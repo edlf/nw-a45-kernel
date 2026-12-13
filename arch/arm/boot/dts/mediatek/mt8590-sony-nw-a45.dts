@@ -24,22 +24,27 @@
 		#size-cells = <1>;
 		ranges;
 
-		stdout-path = "serial0:921600n8";
+		/*
+		 * No speed here: with one, earlycon reprograms the divisor from a
+		 * 1.8432 MHz default clock (divisor 0) and hangs on its first
+		 * character. Without, it keeps U-Boot's 921600 setup.
+		 */
+		stdout-path = "serial0";
 		/*
 		 * The console ends on the screen (tty0). ramoops keeps the
 		 * console tail in the SRAM the vendor kernel used for its RAM
 		 * console: same "DBGC" header, so U-Boot prints it after a
 		 * watchdog reset (panic) and "fastboot oem console" reads it.
 		 */
-		bootargs = "earlycon clk_ignore_unused console=ttyS0,921600 console=tty0 ramoops.mem_address=0x10dc00 ramoops.mem_size=0x1c00 ramoops.console_size=0x1c00 ramoops.record_size=0 ramoops.mem_type=1";
+		bootargs = "earlycon clk_ignore_unused console=ttyS0,921600 console=tty0 ramoops.mem_address=0x10dc00 ramoops.mem_size=0x1c00 ramoops.console_size=0x1c00 ramoops.record_size=0 ramoops.pmsg_size=0 ramoops.ftrace_size=0 ramoops.mem_type=1";
 
 		/*
 		 * U-Boot leaves the panel scanning this RGB565 buffer at the
 		 * start of the frame buffer reservation (bootwalkman handover)
 		 */
-		framebuffer@9fa00000 {
+		framebuffer@9dd00000 {
 			compatible = "simple-framebuffer";
-			reg = <0x9fa00000 (480 * 800 * 2)>;
+			reg = <0x9dd00000 (480 * 800 * 2)>;
 			width = <480>;
 			height = <800>;
 			stride = <(480 * 2)>;
@@ -47,31 +52,89 @@
 		};
 	};
 
-	/* Replaced by ATAG_MEM at boot */
+	/*
+	 * Replaced by ATAG_MEM at boot. The preloader reports 483 MiB (the
+	 * rest of the 512 MiB is the secure world's).
+	 */
 	memory@80000000 {
 		device_type = "memory";
-		reg = <0x80000000 0x20000000>;
+		reg = <0x80000000 0x1e300000>;
+	};
+
+	/*
+	 * eMMC VCC: the MT6323's VEMC_3V3, left on by the preloader. Fixed
+	 * until the PMIC has a driver here.
+	 */
+	emmc_vcc: regulator-emmc-vcc {
+		compatible = "regulator-fixed";
+		regulator-name = "vemc_3v3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+		regulator-boot-on;
 	};
 
 	reserved-memory {
-		/* U-Boot's splash frame buffer (KERNEL_FB_SIZE below the top) */
-		framebuffer@9fa00000 {
-			reg = <0x9fa00000 0x600000>;
+		/* U-Boot's frame buffer reservation (KERNEL_FB_SIZE below the top) */
+		framebuffer@9dd00000 {
+			reg = <0x9dd00000 0x600000>;
 			no-map;
 		};
 	};
 };
 
 &pio {
-	/* The preloader muxes the eMMC pins; these states change nothing */
+	/*
+	 * eMMC on the MSDC0E pins in their MSDC3 function, as the preloader
+	 * leaves them (mode 1 with the special mux bit clear); bias and drive
+	 * are left as set
+	 */
 	mmc3_pins_default: mmc3-default {
+		pins-all {
+			pinmux = <MT2701_PIN_249_MSDC0E_RSTB__FUNC_MSDC0E_RSTB>,
+				 <MT2701_PIN_250_MSDC0E_DAT7__FUNC_MSDC3_DAT7>,
+				 <MT2701_PIN_251_MSDC0E_DAT6__FUNC_MSDC3_DAT6>,
+				 <MT2701_PIN_252_MSDC0E_DAT5__FUNC_MSDC3_DAT5>,
+				 <MT2701_PIN_253_MSDC0E_DAT4__FUNC_MSDC3_DAT4>,
+				 <MT2701_PIN_254_MSDC0E_DAT3__FUNC_MSDC3_DAT3>,
+				 <MT2701_PIN_255_MSDC0E_DAT2__FUNC_MSDC3_DAT2>,
+				 <MT2701_PIN_256_MSDC0E_DAT1__FUNC_MSDC3_DAT1>,
+				 <MT2701_PIN_257_MSDC0E_DAT0__FUNC_MSDC3_DAT0>,
+				 <MT2701_PIN_258_MSDC0E_CMD__FUNC_MSDC3_CMD>,
+				 <MT2701_PIN_259_MSDC0E_CLK__FUNC_MSDC3_CLK>,
+				 <MT2701_PIN_260_MSDC0E_DSL__FUNC_MSDC3_DSL>;
+		};
 	};
 
 	mmc3_pins_uhs: mmc3-uhs {
+		pins-all {
+			pinmux = <MT2701_PIN_249_MSDC0E_RSTB__FUNC_MSDC0E_RSTB>,
+				 <MT2701_PIN_250_MSDC0E_DAT7__FUNC_MSDC3_DAT7>,
+				 <MT2701_PIN_251_MSDC0E_DAT6__FUNC_MSDC3_DAT6>,
+				 <MT2701_PIN_252_MSDC0E_DAT5__FUNC_MSDC3_DAT5>,
+				 <MT2701_PIN_253_MSDC0E_DAT4__FUNC_MSDC3_DAT4>,
+				 <MT2701_PIN_254_MSDC0E_DAT3__FUNC_MSDC3_DAT3>,
+				 <MT2701_PIN_255_MSDC0E_DAT2__FUNC_MSDC3_DAT2>,
+				 <MT2701_PIN_256_MSDC0E_DAT1__FUNC_MSDC3_DAT1>,
+				 <MT2701_PIN_257_MSDC0E_DAT0__FUNC_MSDC3_DAT0>,
+				 <MT2701_PIN_258_MSDC0E_CMD__FUNC_MSDC3_CMD>,
+				 <MT2701_PIN_259_MSDC0E_CLK__FUNC_MSDC3_CLK>,
+				 <MT2701_PIN_260_MSDC0E_DSL__FUNC_MSDC3_DSL>;
+		};
 	};
 };
 
 &uart0 {
+	status = "okay";
+};
+
+/* Device only: VBUS/ID detection is the PMIC's and has no driver yet */
+&usb0 {
+	dr_mode = "peripheral";
+	status = "okay";
+};
+
+&u2phy {
 	status = "okay";
 };
 
@@ -82,6 +145,7 @@
 	bus-width = <8>;
 	/* As in U-Boot, until the source clock is confirmed */
 	max-frequency = <10000000>;
+	vmmc-supply = <&emmc_vcc>;
 	cap-mmc-highspeed;
 	non-removable;
 	no-sd;
