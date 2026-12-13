@@ -8,6 +8,7 @@
  */
 
 /dts-v1/;
+#include <dt-bindings/gpio/gpio.h>
 #include "mt8590.dtsi"
 
 / {
@@ -109,6 +110,14 @@
 };
 
 &pio {
+	/* bias as the boot loader leaves it (board pull-ups) */
+	i2c1_pins: i2c1-default {
+		pins-bus {
+			pinmux = <MT2701_PIN_57_SDA1__FUNC_SDA1>,
+				 <MT2701_PIN_58_SCL1__FUNC_SCL1>;
+		};
+	};
+
 	/*
 	 * eMMC on the MSDC0E pins in their MSDC3 function, as the preloader
 	 * leaves them (mode 1 with the special mux bit clear); bias and drive
@@ -155,6 +164,24 @@
 
 &bls {
 	status = "okay";
+};
+
+&i2c1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c1_pins>;
+	clock-frequency = <400000>;
+	status = "okay";
+
+	/*
+	 * Also on this bus: the LM3630 backlight LED driver at 0x36, set up
+	 * by the boot loader.
+	 */
+	touchscreen@48 {
+		compatible = "himax,hx8526e", "himax,hx852es";
+		reg = <0x48>;
+		interrupts-extended = <&pio 5 IRQ_TYPE_EDGE_FALLING>; /* EINT5 = GPIO27 */
+		reset-gpios = <&pio 239 GPIO_ACTIVE_LOW>;
+	};
 };
 
 &dsi {
