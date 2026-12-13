@@ -347,6 +347,11 @@
 			phys = <&u2port0 PHY_TYPE_USB2>;
 			clocks = <&clk26m>, <&clk26m>, <&clk26m>;
 			clock-names = "main", "mcu", "univpll";
+			/*
+			 * Hold the domain: the audio front end shares it, and powers
+			 * it off on runtime suspend when nothing else does
+			 */
+			power-domains = <&scpsys MT2701_POWER_DOMAIN_IFR_MSC>;
 			status = "disabled";
 		};
 
