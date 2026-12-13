@@ -1044,7 +1044,8 @@ static const struct scp_soc_data mt2701_data = {
  * MT8590: the MT2701 domains, but powering up the ones the boot loader
  * left off (HIF at least) takes the USB device port (MUSB) off the bus:
  * leave them as they are until a consumer asks. IFR_MSC feeds the USB
- * controller among others and the vendor kernel never turns it off.
+ * controller among others and the vendor kernel never turns it off. The
+ * display does not come back once DISP has been off in system suspend.
  */
 static const struct scp_soc_data mt8590_data = {
 	.domains = scp_domain_data_mt2701,
@@ -1055,7 +1056,8 @@ static const struct scp_soc_data mt8590_data = {
 	},
 	.bus_prot_reg_update = true,
 	.keep_boot_state = true,
-	.always_on = BIT(MT2701_POWER_DOMAIN_IFR_MSC),
+	.always_on = BIT(MT2701_POWER_DOMAIN_IFR_MSC) |
+		     BIT(MT2701_POWER_DOMAIN_DISP),
 };
 
 static const struct scp_soc_data mt2712_data = {
