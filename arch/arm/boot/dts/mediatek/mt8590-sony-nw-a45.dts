@@ -96,6 +96,30 @@
 	 * eMMC VCC: the MT6323's VEMC_3V3, left on by the preloader. Fixed
 	 * until the PMIC has a driver here.
 	 */
+	/*
+	 * microSD supplies, as on Sony's BBDMP3 board: GPIO111 switches the
+	 * card's 3.3 V, GPIO112 high moves its signals from 3.3 V to 1.8 V
+	 */
+	sd_vcc: regulator-sd-vcc {
+		compatible = "regulator-fixed";
+		regulator-name = "sd_vcc";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&pio 111 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+	};
+
+	sd_vccq: regulator-sd-vccq {
+		compatible = "regulator-gpio";
+		regulator-name = "sd_vccq";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <3300000>;
+		gpios = <&pio 112 GPIO_ACTIVE_HIGH>;
+		gpios-states = <0>;
+		states = <3300000 0>, <1800000 1>;
+	};
+
 	emmc_vcc: regulator-emmc-vcc {
 		compatible = "regulator-fixed";
 		regulator-name = "vemc_3v3";
@@ -169,6 +193,50 @@
 	 * leaves them (mode 1 with the special mux bit clear); bias and drive
 	 * are left as set
 	 */
+	/* microSD (MSDC1); card detect is GPIO101 (EINT74), low = card in */
+	mmc1_pins_default: mmc1-default {
+		pins-cmd-dat {
+			pinmux = <MT2701_PIN_107_MSDC1_DAT0__FUNC_MSDC1_DAT0>,
+				 <MT2701_PIN_108_MSDC1_DAT1__FUNC_MSDC1_DAT1>,
+				 <MT2701_PIN_109_MSDC1_DAT2__FUNC_MSDC1_DAT2>,
+				 <MT2701_PIN_110_MSDC1_DAT3__FUNC_MSDC1_DAT3>,
+				 <MT2701_PIN_105_MSDC1_CMD__FUNC_MSDC1_CMD>;
+			input-enable;
+			drive-strength = <4>;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_10>;
+		};
+
+		pins-clk {
+			pinmux = <MT2701_PIN_106_MSDC1_CLK__FUNC_MSDC1_CLK>;
+			drive-strength = <4>;
+			bias-pull-down;
+		};
+
+		pins-insert {
+			pinmux = <MT2701_PIN_101_SPI2_CSN__FUNC_GPIO101>;
+			bias-pull-up;
+		};
+	};
+
+	mmc1_pins_uhs: mmc1-uhs {
+		pins-cmd-dat {
+			pinmux = <MT2701_PIN_107_MSDC1_DAT0__FUNC_MSDC1_DAT0>,
+				 <MT2701_PIN_108_MSDC1_DAT1__FUNC_MSDC1_DAT1>,
+				 <MT2701_PIN_109_MSDC1_DAT2__FUNC_MSDC1_DAT2>,
+				 <MT2701_PIN_110_MSDC1_DAT3__FUNC_MSDC1_DAT3>,
+				 <MT2701_PIN_105_MSDC1_CMD__FUNC_MSDC1_CMD>;
+			input-enable;
+			drive-strength = <4>;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_10>;
+		};
+
+		pins-clk {
+			pinmux = <MT2701_PIN_106_MSDC1_CLK__FUNC_MSDC1_CLK>;
+			drive-strength = <4>;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
+		};
+	};
+
 	mmc3_pins_default: mmc3-default {
 		pins-all {
 			pinmux = <MT2701_PIN_249_MSDC0E_RSTB__FUNC_MSDC0E_RSTB>,
@@ -499,6 +567,22 @@
 };
 
 &u2phy {
+	status = "okay";
+};
+
+&mmc1 {
+	pinctrl-names = "default", "state_uhs";
+	pinctrl-0 = <&mmc1_pins_default>;
+	pinctrl-1 = <&mmc1_pins_uhs>;
+	bus-width = <4>;
+	max-frequency = <50000000>;
+	cap-sd-highspeed;
+	cd-gpios = <&pio 101 GPIO_ACTIVE_LOW>;
+	disable-wp;
+	vmmc-supply = <&sd_vcc>;
+	vqmmc-supply = <&sd_vccq>;
+	no-mmc;
+	no-sdio;
 	status = "okay";
 };
 
