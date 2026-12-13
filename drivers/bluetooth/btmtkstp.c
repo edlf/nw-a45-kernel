@@ -1290,6 +1290,24 @@ static void mtkstp_remove(struct serdev_device *serdev)
 	hci_free_dev(bdev->hdev);
 }
 
+/*
+ * CONSYS has to stay powered while it is in use: losing its power domain
+ * in suspend crashes its MCU, which then needs a full WMT restart. Put the
+ * device on the wakeup path, which keeps an active-wakeup domain on.
+ */
+static int mtkstp_suspend(struct device *dev)
+{
+	struct mtkstp_dev *bdev = dev_get_drvdata(dev);
+
+	mutex_lock(&bdev->users_lock);
+	if (bdev->users)
+		device_set_wakeup_path(dev);
+	mutex_unlock(&bdev->users_lock);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mtkstp_pm_ops, mtkstp_suspend, NULL);
+
 static const struct of_device_id mtkstp_of_match[] = {
 	{ .compatible = "mediatek,mt8590-bluetooth" },
 	{ }
@@ -1302,6 +1320,7 @@ static struct serdev_device_driver mtkstp_driver = {
 	.driver = {
 		.name = "btmtkstp",
 		.of_match_table = mtkstp_of_match,
+		.pm = pm_sleep_ptr(&mtkstp_pm_ops),
 	},
 };
 module_serdev_device_driver(mtkstp_driver);
