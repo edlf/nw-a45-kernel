@@ -303,6 +303,18 @@
 			status = "disabled";
 		};
 
+		i2c2: i2c@11009000 {
+			compatible = "mediatek,mt2701-i2c", "mediatek,mt6577-i2c";
+			reg = <0x11009000 0x70>, <0x11000300 0x80>;
+			interrupts = <GIC_SPI 46 IRQ_TYPE_LEVEL_LOW>;
+			clock-div = <16>;
+			clocks = <&pericfg CLK_PERI_I2C2>, <&pericfg CLK_PERI_AP_DMA>;
+			clock-names = "main", "dma";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
 		btif: serial@1100c000 {
 			compatible = "mediatek,mt8590-btif", "mediatek,mtk-btif";
 			reg = <0x1100c000 0x1000>;
