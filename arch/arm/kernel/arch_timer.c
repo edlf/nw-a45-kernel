@@ -8,6 +8,7 @@
 #include <linux/init.h>
 #include <linux/types.h>
 #include <linux/errno.h>
+#include <linux/of.h>
 
 #include <asm/delay.h>
 #include <asm/arch_timer.h>
@@ -35,6 +36,17 @@ int __init arch_timer_arch_init(void)
 
 	if (arch_timer_rate == 0)
 		return -ENXIO;
+
+	/*
+	 * Where firmware leaves each CPU's virtual counter at a different
+	 * offset, a delay that migrates between CPUs reads a counter that
+	 * jumps: back by the offset, a microsecond delay spins for minutes.
+	 * Leave udelay() to a global timer then.
+	 */
+	if (of_find_node_with_property(NULL, "arm,cntvoff-unsynchronised")) {
+		pr_info("arch_timer: virtual counters not synchronised, not used for udelay\n");
+		return 0;
+	}
 
 	arch_timer_delay_timer_register();
 
