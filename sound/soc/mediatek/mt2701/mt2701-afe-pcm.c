@@ -119,7 +119,61 @@ static int mt2701_afe_i2s_startup(struct snd_pcm_substream *substream,
 	if (i2s_num < 0)
 		return i2s_num;
 
+	if (afe_priv->i2s_path[i2s_num].slave)
+		return 0;
+
 	return mt2701_afe_enable_mclk(afe, mode ? 1 : i2s_num);
+}
+
+/*
+ * Before a slave path stops, move whatever still takes its timing from the
+ * path's clock (memifs, their IRQ counters, the ASRC timing) back to an
+ * internal rate: a memif whose clock is gone hangs the bus on its next
+ * register access (the agent disable at shutdown).
+ */
+static void mt2701_slave_timing_release(struct mtk_base_afe *afe,
+					struct mt2701_i2s_path *i2s_path)
+{
+	struct mt2701_afe_private *afe_priv = afe->platform_priv;
+	int i2s_num = i2s_path - afe_priv->i2s_path;
+	unsigned int fs = MT2701_FS_I2S(i2s_num), safe = 5; /* 48 kHz */
+	unsigned int val, mask;
+	int i;
+
+	for (i = 0; i < afe->memif_size; i++) {
+		const struct mtk_base_memif_data *d = afe->memif[i].data;
+
+		if (d->fs_reg < 0)
+			continue;
+		mask = (1 << d->fs_maskbit) - 1;
+		regmap_read(afe->regmap, d->fs_reg, &val);
+		if (((val >> d->fs_shift) & mask) == fs)
+			regmap_update_bits(afe->regmap, d->fs_reg,
+					   mask << d->fs_shift,
+					   safe << d->fs_shift);
+	}
+
+	for (i = 0; i < afe->irqs_size; i++) {
+		const struct mtk_base_irq_data *d = afe->irqs[i].irq_data;
+
+		if (d->irq_fs_reg < 0)
+			continue;
+		mask = (1 << d->irq_fs_maskbit) - 1;
+		regmap_read(afe->regmap, d->irq_fs_reg, &val);
+		if (((val >> d->irq_fs_shift) & mask) == fs)
+			regmap_update_bits(afe->regmap, d->irq_fs_reg,
+					   mask << d->irq_fs_shift,
+					   safe << d->irq_fs_shift);
+	}
+
+	for (i = 0; i < MTK_STREAM_NUM; i++) {
+		const struct mt2701_i2s_data *d = i2s_path->i2s_data[i];
+
+		regmap_update_bits(afe->regmap, i == SNDRV_PCM_STREAM_PLAYBACK ?
+				   ASMO_TIMING_CON1 : ASMI_TIMING_CON1,
+				   d->i2s_asrc_fs_mask << d->i2s_asrc_fs_shift,
+				   safe << d->i2s_asrc_fs_shift);
+	}
 }
 
 static int mt2701_afe_i2s_path_disable(struct mtk_base_afe *afe,
@@ -133,6 +187,9 @@ static int mt2701_afe_i2s_path_disable(struct mtk_base_afe *afe,
 
 	if (i2s_path->on[stream_dir])
 		return 0;
+
+	if (i2s_path->slave)
+		mt2701_slave_timing_release(afe, i2s_path);
 
 	/* disable i2s */
 	regmap_update_bits(afe->regmap, i2s_data->i2s_ctrl_reg,
@@ -170,7 +227,61 @@ static void mt2701_afe_i2s_shutdown(struct snd_pcm_substream *substream,
 
 exit:
 	/* disable mclk */
-	mt2701_afe_disable_mclk(afe, mode ? 1 : i2s_num);
+	if (!i2s_path->slave)
+		mt2701_afe_disable_mclk(afe, mode ? 1 : i2s_num);
+}
+
+/*
+ * Slave mode, without ASRC: the codec drives BCK and LRCK into the I2S-in
+ * pins of the path, and the I2S-out follows them. Set the I2S-in to slave
+ * first, then the I2S-out (as MediaTek's driver does); both take the 8 kHz
+ * rate code, and the output timing follows the path's clock.
+ */
+static int mt2701_i2s_path_enable_slave(struct mtk_base_afe *afe,
+					struct mt2701_i2s_path *i2s_path,
+					int stream_dir)
+{
+	struct mt2701_afe_private *afe_priv = afe->platform_priv;
+	const struct mt2701_i2s_data *in = i2s_path->i2s_data[SNDRV_PCM_STREAM_CAPTURE];
+	const struct mt2701_i2s_data *i2s_data = i2s_path->i2s_data[stream_dir];
+	int i2s_num = i2s_path - afe_priv->i2s_path;
+	unsigned int mask, val;
+
+	mask = ASYS_I2S_CON_FS | ASYS_I2S_CON_I2S_COUPLE_MODE |
+	       ASYS_I2S_CON_I2S_MODE | ASYS_I2S_CON_WIDE_MODE |
+	       ASYS_I2S_CON_SLAVE;
+	val = ASYS_I2S_CON_FS_SET(0) | ASYS_I2S_CON_I2S_MODE |
+	      ASYS_I2S_CON_WIDE_MODE_SET(1) | ASYS_I2S_CON_SLAVE;
+
+	regmap_update_bits(afe->regmap, in->i2s_ctrl_reg,
+			   mask | ASYS_I2S_IN_PHASE_FIX,
+			   val | ASYS_I2S_IN_PHASE_FIX);
+	regmap_update_bits(afe->regmap, ASMI_TIMING_CON1,
+			   in->i2s_asrc_fs_mask << in->i2s_asrc_fs_shift,
+			   MT2701_FS_I2S(i2s_num) << in->i2s_asrc_fs_shift);
+
+	if (stream_dir == SNDRV_PCM_STREAM_PLAYBACK) {
+		regmap_update_bits(afe->regmap, i2s_data->i2s_ctrl_reg,
+				   mask | ASYS_I2S_CON_LAT_DATA_EN,
+				   val | ASYS_I2S_CON_LAT_DATA_EN);
+		regmap_update_bits(afe->regmap, ASMO_TIMING_CON1,
+				   i2s_data->i2s_asrc_fs_mask
+				   << i2s_data->i2s_asrc_fs_shift,
+				   MT2701_FS_I2S(i2s_num)
+				   << i2s_data->i2s_asrc_fs_shift);
+	}
+
+	mt2701_afe_enable_i2s(afe, i2s_path, stream_dir);
+
+	regmap_update_bits(afe->regmap, i2s_data->i2s_ctrl_reg,
+			   ASYS_I2S_CON_RESET, ASYS_I2S_CON_RESET);
+	udelay(1);
+	regmap_update_bits(afe->regmap, i2s_data->i2s_ctrl_reg,
+			   ASYS_I2S_CON_RESET, 0);
+	udelay(1);
+	regmap_update_bits(afe->regmap, i2s_data->i2s_ctrl_reg,
+			   ASYS_I2S_CON_I2S_EN, ASYS_I2S_CON_I2S_EN);
+	return 0;
 }
 
 static int mt2701_i2s_path_enable(struct mtk_base_afe *afe,
@@ -185,6 +296,9 @@ static int mt2701_i2s_path_enable(struct mtk_base_afe *afe,
 	/* no need to enable if already done */
 	if (++i2s_path->on[stream_dir] != 1)
 		return 0;
+
+	if (i2s_path->slave)
+		return mt2701_i2s_path_enable_slave(afe, i2s_path, stream_dir);
 
 	fs = mt2701_afe_i2s_fs(rate);
 
@@ -248,9 +362,11 @@ static int mt2701_afe_i2s_prepare(struct snd_pcm_substream *substream,
 	if (i2s_path->occupied[substream->stream])
 		return -EBUSY;
 
-	ret = mt2701_mclk_configuration(afe, mode ? 1 : i2s_num);
-	if (ret)
-		return ret;
+	if (!i2s_path->slave) {
+		ret = mt2701_mclk_configuration(afe, mode ? 1 : i2s_num);
+		if (ret)
+			return ret;
+	}
 
 	i2s_path->occupied[substream->stream] = 1;
 
@@ -283,6 +399,36 @@ static int mt2701_afe_i2s_set_sysclk(struct snd_soc_dai *dai, int clk_id,
 	}
 
 	afe_priv->i2s_path[mode ? 1 : i2s_num].mclk_rate = freq;
+
+	return 0;
+}
+
+static int mt2701_afe_i2s_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
+{
+	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
+	struct mt2701_afe_private *afe_priv = afe->platform_priv;
+	int i2s_num = mt2701_dai_num_to_i2s(afe, dai->id);
+
+	if (i2s_num < 0)
+		return i2s_num;
+
+	if ((fmt & SND_SOC_DAIFMT_FORMAT_MASK) != SND_SOC_DAIFMT_I2S ||
+	    (fmt & SND_SOC_DAIFMT_INV_MASK) != SND_SOC_DAIFMT_NB_NF)
+		return -EINVAL;
+
+	switch (fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) {
+	case SND_SOC_DAIFMT_BP_FP:
+		afe_priv->i2s_path[i2s_num].slave = false;
+		break;
+	case SND_SOC_DAIFMT_BC_FC:
+		/* only I2SO1 and I2SO2 have the latch for slave mode here */
+		if (i2s_num > 1 || afe_priv->soc->has_one_heart_mode)
+			return -EINVAL;
+		afe_priv->i2s_path[i2s_num].slave = true;
+		break;
+	default:
+		return -EINVAL;
+	}
 
 	return 0;
 }
@@ -494,11 +640,39 @@ static int mt2701_dlm_fe_trigger(struct snd_pcm_substream *substream,
 	}
 }
 
+/*
+ * A front end feeding an I2S path in slave mode runs on that path's clock,
+ * not on a rate of its own: return its timing code, or -1.
+ */
+static int mt2701_slave_fs(struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct snd_soc_component *component =
+		snd_soc_rtdcom_lookup(rtd, AFE_PCM_NAME);
+	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(component);
+	struct mt2701_afe_private *afe_priv = afe->platform_priv;
+	struct snd_soc_dpcm *dpcm;
+
+	for_each_dpcm_be(rtd, substream->stream, dpcm) {
+		int i2s_num = snd_soc_rtd_to_cpu(dpcm->be, 0)->id - MT2701_IO_I2S;
+
+		if (i2s_num >= 0 && i2s_num < afe_priv->soc->i2s_num &&
+		    afe_priv->i2s_path[i2s_num].slave)
+			return MT2701_FS_I2S(i2s_num);
+	}
+
+	return -1;
+}
+
 static int mt2701_memif_fs(struct snd_pcm_substream *substream,
 			   unsigned int rate)
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	int fs;
+
+	fs = mt2701_slave_fs(substream);
+	if (fs >= 0)
+		return fs;
 
 	if (snd_soc_rtd_to_cpu(rtd, 0)->id != MT2701_MEMIF_ULBT)
 		fs = mt2701_afe_i2s_fs(rate);
@@ -510,7 +684,9 @@ static int mt2701_memif_fs(struct snd_pcm_substream *substream,
 
 static int mt2701_irq_fs(struct snd_pcm_substream *substream, unsigned int rate)
 {
-	return mt2701_afe_i2s_fs(rate);
+	int fs = mt2701_slave_fs(substream);
+
+	return fs >= 0 ? fs : mt2701_afe_i2s_fs(rate);
 }
 
 /* FE DAIs */
@@ -538,6 +714,7 @@ static const struct snd_soc_dai_ops mt2701_afe_i2s_ops = {
 	.shutdown	= mt2701_afe_i2s_shutdown,
 	.prepare	= mt2701_afe_i2s_prepare,
 	.set_sysclk	= mt2701_afe_i2s_set_sysclk,
+	.set_fmt	= mt2701_afe_i2s_set_fmt,
 };
 
 /* MRG BE DAIs */

@@ -166,5 +166,10 @@
 #define ASYS_I2S_CON_WIDE_MODE		(0x1 << 1)
 #define ASYS_I2S_CON_WIDE_MODE_SET(x)	((x) << 1)
 #define ASYS_I2S_IN_PHASE_FIX		(0x1 << 31)
+#define ASYS_I2S_CON_SLAVE		(0x1 << 2)
+/* I2SO1 and I2SO2: latch the data, needed in slave mode without ASRC */
+#define ASYS_I2S_CON_LAT_DATA_EN	(0x1 << 26)
+/* timing source codes past the sample rates: the clock of I2S path n */
+#define MT2701_FS_I2S(n)		(0x9 + (n))
 
 #endif

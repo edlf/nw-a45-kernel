@@ -73,6 +73,7 @@ struct mt2701_i2s_data {
 
 struct mt2701_i2s_path {
 	int mclk_rate;
+	bool slave;	/* BCK and LRCK come from the codec */
 	int on[MTK_STREAM_NUM];
 	int occupied[MTK_STREAM_NUM];
 	const struct mt2701_i2s_data *i2s_data[MTK_STREAM_NUM];
