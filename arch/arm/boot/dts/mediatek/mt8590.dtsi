@@ -105,6 +105,11 @@
 			     <GIC_PPI 10 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_LEVEL_HIGH)>;
 		/* The vendor kernel calibrates rather than trusting CNTFRQ */
 		clock-frequency = <13000000>;
+		/*
+		 * The secure firmware leaves CPU1's virtual counter ~394 s ahead
+		 * of CPU0's: time udelay() with the GPT instead
+		 */
+		arm,cntvoff-unsynchronised;
 	};
 
 	soc {
