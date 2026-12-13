@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/sound/mediatek,mt2701-cxd3778gf.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT2701 with Sony CXD3778GF codec
+
+maintainers:
+  - Linux Sound Maintainers <linux-sound@vger.kernel.org>
+
+description:
+  Headphone playback through I2S0 of the MT2701 (or MT8590) AFE, with the
+  CXD3778GF as clock provider, as on the Sony NW-A40 series.
+
+properties:
+  compatible:
+    const: mediatek,mt2701-cxd3778gf-machine
+
+  mediatek,platform:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The phandle of the MT2701 ASoC platform (the AFE).
+
+  mediatek,audio-codec:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The phandle of the CXD3778GF codec.
+
+  pinctrl-names:
+    const: default
+
+  pinctrl-0:
+    maxItems: 1
+
+required:
+  - compatible
+  - mediatek,platform
+  - mediatek,audio-codec
+
+additionalProperties: false
+
+examples:
+  - |
+    sound {
+        compatible = "mediatek,mt2701-cxd3778gf-machine";
+        mediatek,platform = <&afe>;
+        mediatek,audio-codec = <&cxd3778gf>;
+        pinctrl-names = "default";
+        pinctrl-0 = <&i2s0_pins>;
+    };
