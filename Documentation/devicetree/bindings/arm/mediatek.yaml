@@ -130,6 +130,10 @@ properties:
           - const: mediatek,mt8135
       - items:
           - enum:
+              - sony,nw-a45
+          - const: mediatek,mt8590
+      - items:
+          - enum:
               - mediatek,mt8167-pumpkin
           - const: mediatek,mt8167
       - description: Google Elm (Acer Chromebook R13)
