@@ -103,10 +103,14 @@ static int mt2701_cxd3778gf_machine_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -EINVAL, "no mediatek,audio-codec\n");
 	}
 
+	/*
+	 * A front end's codec is COMP_DUMMY(), an empty array: only touch the
+	 * components a link has
+	 */
 	for_each_card_prelinks(card, i, dai_link) {
-		if (!dai_link->platforms->name)
+		if (dai_link->num_platforms && !dai_link->platforms->name)
 			dai_link->platforms->of_node = platform_node;
-		if (!dai_link->codecs->name)
+		if (dai_link->num_codecs && !dai_link->codecs->name)
 			dai_link->codecs->of_node = codec_node;
 	}
 
