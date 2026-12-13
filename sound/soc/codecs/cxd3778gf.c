@@ -1,0 +1,678 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Sony CXD3778GF audio codec with S-Master headphone amplifier
+ *
+ * Register meanings and sequences are taken from Sony's driver in the
+ * NW-A40 series kernel sources. Only PCM playback to the single-ended
+ * headphone output is supported, with the codec as I2S clock master on
+ * its SD1 input.
+ *
+ * The volume steps come from Sony's per-board table, a firmware file
+ * (121 rows of 13 bytes, as Sony's userspace loads them): without it the
+ * output stays muted.
+ */
+
+#include <linux/delay.h>
+#include <linux/firmware.h>
+#include <linux/gpio/consumer.h>
+#include <linux/i2c.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/regmap.h>
+#include <linux/regulator/consumer.h>
+#include <sound/pcm_params.h>
+#include <sound/soc.h>
+#include <sound/tlv.h>
+
+#define CXD_DEVICE_ID		0x00
+#define CXD_REVISION_ID		0x01
+#define CXD_SYSTEM		0x03
+#define CXD_OSC_ON		0x04
+#define CXD_OSC_SEL		0x05
+#define CXD_OSC_EN		0x06
+#define CXD_PLUG_DET		0x07
+#define CXD_MICBIAS		0x08
+#define CXD_TRIM0		0x09
+#define CXD_TRIM1		0x0a
+#define CXD_TRIM2		0x0b
+#define CXD_BLK_FREQ0		0x10
+#define CXD_BLK_FREQ1		0x11
+#define CXD_BLK_ON0		0x12
+#define CXD_CLK_EN0		0x14
+#define CXD_CLK_EN1		0x15
+#define CXD_CLK_EN2		0x16
+#define CXD_CLK_HALT		0x17
+#define CXD_SW_XRST0		0x18
+#define CXD_SD_ENABLE		0x1a
+#define CXD_SD1_MODE		0x1b
+#define CXD_SD1_MASK		0x1c
+#define CXD_SD1_MISC		0x1d
+#define CXD_SD2_MODE		0x1e
+#define CXD_CLK_OUTPUT		0x22
+#define CXD_I2S_INT_EN		0x23
+#define CXD_PLAYVOL		0x25
+#define CXD_AINVOL		0x27
+#define CXD_SDIN1VOL		0x28
+#define CXD_SDIN2VOL		0x29
+#define CXD_SR_PLAY1		0x2a
+#define CXD_SR_PLAY3		0x2c
+#define CXD_SR_REC1		0x2d
+#define CXD_CODEC_EN		0x30
+#define CXD_MIC1_REG0		0x39
+#define CXD_MIC1_REG1		0x3a
+#define CXD_PHV_L		0x49
+#define CXD_PHV_R		0x4b
+#define CXD_PHV_CTRL0		0x4c
+#define CXD_CPCTL1		0x51
+#define CXD_CPCTL3		0x53
+#define CXD_DITH_LEV1		0x54
+#define CXD_DITH_LEV2		0x55
+#define CXD_DITH		0x56
+#define CXD_LINEOUT_VOL		0x62
+#define CXD_DAMP_REF		0x63
+#define CXD_DAMP_VOL_CTRL1	0x64
+#define CXD_DAMP_VOL_CTRL2	0x65
+#define CXD_DAMP_VOL_CTRL3	0x66
+#define CXD_HPOUT2_CTRL1	0x67
+#define CXD_HPOUT2_CTRL2	0x68
+#define CXD_HPOUT2_CTRL3	0x69
+#define CXD_HPOUT2_CTRL4	0x6a
+#define CXD_MEM_CTRL		0x70
+#define CXD_MEM_ADDR		0x71
+#define CXD_MEM_WDAT		0x72
+#define CXD_MEM_INIT		0x7c
+#define CXD_DNC_INTP		0x81
+#define CXD_NS_PMUTE		0xc2
+#define CXD_NS_CTRL		0xc3
+#define CXD_DITHER_CTRL1	0xc7
+#define CXD_DITHER_CTRL2	0xc8
+#define CXD_PWM_CTRL0		0xd2
+#define CXD_PWM_CTRL1		0xd3
+#define CXD_PAD_DRIVE0		0xe7
+#define CXD_PAD_DRIVE1		0xe8
+
+#define CXD_MUTE_CODE		0x33	/* of the digital volumes */
+
+/* a row of Sony's volume table */
+enum {
+	ROW_LINEIN, ROW_SDIN1, ROW_SDIN2, ROW_PLAY, ROW_LINEOUT, ROW_HPOUT,
+	ROW_HPOUT2_CTRL3 = 12, ROW_SIZE,
+};
+#define VOL_STEPS		121
+#define VOL_DEFAULT		20
+#define VOL_FW			"sony/cxd3778gf-hp-vol.bin"
+
+struct cxd3778gf {
+	struct device *dev;
+	struct regmap *regmap;
+	struct gpio_desc *vl_en;
+	struct gpio_desc *avdd_en;
+	struct gpio_desc *ldo_en;
+	struct gpio_desc *reset;
+	struct gpio_desc *mute;
+	struct regulator_bulk_data supplies[2];
+	u8 vol_table[VOL_STEPS][ROW_SIZE];
+	bool have_vol;
+	bool lr_reverse;
+	int volume;
+	bool hp_on;
+	bool osc48;	/* the 48 kHz family oscillator runs */
+};
+
+static const struct regmap_config cxd3778gf_regmap = {
+	.reg_bits = 8,
+	.val_bits = 8,
+	.max_register = 0xff,
+	.cache_type = REGCACHE_NONE,
+};
+
+static int cxd_w(struct cxd3778gf *cxd, unsigned int reg, unsigned int val)
+{
+	return regmap_write(cxd->regmap, reg, val);
+}
+
+static int cxd_m(struct cxd3778gf *cxd, unsigned int reg, unsigned int val,
+		 unsigned int mask)
+{
+	return regmap_update_bits(cxd->regmap, reg, mask, val);
+}
+
+/* Power up as Sony's driver does, with the headphone output muted */
+static int cxd3778gf_power_on(struct cxd3778gf *cxd)
+{
+	int ret;
+
+	gpiod_set_value_cansleep(cxd->mute, 1);
+	gpiod_set_value_cansleep(cxd->vl_en, 1);
+	gpiod_set_value_cansleep(cxd->avdd_en, 1);
+	usleep_range(1000, 2000);
+
+	ret = regulator_bulk_enable(ARRAY_SIZE(cxd->supplies), cxd->supplies);
+	if (ret) {
+		gpiod_set_value_cansleep(cxd->avdd_en, 0);
+		return ret;
+	}
+
+	gpiod_set_value_cansleep(cxd->ldo_en, 1);
+	usleep_range(10000, 11000);
+	gpiod_set_value_cansleep(cxd->reset, 0);
+	usleep_range(1000, 2000);
+
+	return 0;
+}
+
+static void cxd3778gf_power_off(struct cxd3778gf *cxd)
+{
+	gpiod_set_value_cansleep(cxd->mute, 1);
+	gpiod_set_value_cansleep(cxd->reset, 1);
+	usleep_range(1000, 2000);
+	gpiod_set_value_cansleep(cxd->ldo_en, 0);
+	usleep_range(1000, 2000);
+	regulator_bulk_disable(ARRAY_SIZE(cxd->supplies), cxd->supplies);
+	usleep_range(1000, 2000);
+	gpiod_set_value_cansleep(cxd->avdd_en, 0);
+}
+
+/* Sony's startup_chip() for its TYPE_A boards, at 44.1 kHz */
+static void cxd3778gf_init_chip(struct cxd3778gf *cxd)
+{
+	cxd_w(cxd, CXD_TRIM0, 0x36);
+	cxd_w(cxd, CXD_TRIM1, 0x07);
+	cxd_w(cxd, CXD_TRIM2, 0x1f);
+	cxd_m(cxd, CXD_BLK_ON0, 0x0f, 0x0f);
+	cxd_m(cxd, CXD_SYSTEM, 0x03, 0x03);
+
+	/* the 44.1 kHz family crystal oscillator */
+	cxd_m(cxd, CXD_OSC_ON, 0x10, 0x10);
+	cxd_m(cxd, CXD_OSC_SEL, 0x01, 0x11);
+	usleep_range(1000, 2000);
+	cxd_m(cxd, CXD_OSC_EN, 0x10, 0x10);
+	cxd->osc48 = false;
+
+	cxd_w(cxd, CXD_PAD_DRIVE1, 0x03);
+	cxd_m(cxd, CXD_CLK_EN0, 0x17, 0x17);
+	cxd_m(cxd, CXD_CLK_EN2, 0x40, 0x40);
+	cxd_m(cxd, CXD_SD1_MISC, 0x00, 0xd1);	/* I2S */
+	cxd_w(cxd, CXD_I2S_INT_EN, 0x03);
+	cxd_m(cxd, CXD_SD_ENABLE, 0x00, 0x44);
+	cxd_m(cxd, CXD_SD1_MODE, 0x0c, 0x0f);
+	cxd_w(cxd, CXD_PAD_DRIVE0, 0x33);
+	cxd_m(cxd, CXD_SD2_MODE, 0x58, 0x5f);
+	cxd_m(cxd, CXD_DNC_INTP, 0x00, 0x01);
+	cxd_m(cxd, CXD_CODEC_EN, 0x80, 0x80);
+	cxd_m(cxd, CXD_MEM_INIT, 0x08, 0x08);
+	usleep_range(1000, 2000);
+
+	cxd_w(cxd, CXD_DITHER_CTRL1, 0x7f);
+	cxd_w(cxd, CXD_DITHER_CTRL2, 0xb5);
+	cxd_w(cxd, CXD_DITH_LEV1, 0xaa);
+	cxd_w(cxd, CXD_DITH_LEV2, 0xaa);
+	cxd_w(cxd, CXD_DITH, 0x03);
+	cxd_m(cxd, CXD_MEM_INIT, 0x08, 0x08);
+	cxd_m(cxd, CXD_SD_ENABLE, 0x05, 0x05);
+
+	cxd_w(cxd, CXD_PHV_CTRL0, 0x80);	/* PHV changes at zero cross */
+	cxd_w(cxd, CXD_SR_PLAY1, 0x1c);		/* soft ramps */
+	cxd_w(cxd, CXD_SR_PLAY3, 0x01);
+	cxd_w(cxd, CXD_SR_REC1, 0x10);
+	cxd_w(cxd, CXD_BLK_FREQ0, 0x60);
+	cxd_m(cxd, CXD_BLK_FREQ1, 0x50, 0xf0);
+	cxd_w(cxd, CXD_MIC1_REG1, 0x01);
+	cxd_w(cxd, CXD_PLUG_DET, 0x10);
+	cxd_m(cxd, CXD_MIC1_REG0, 0x10, 0x10);
+	cxd_m(cxd, CXD_MICBIAS, 0x00, 0x0f);
+}
+
+/*
+ * The tone control RAM, flat: 64 five-byte coefficients, unity (0x20) at
+ * the head of each of the ten filter sections and zero elsewhere.
+ */
+static int cxd3778gf_load_flat_tone(struct cxd3778gf *cxd)
+{
+	static const u8 unity[] = { 0, 5, 10, 15, 20, 32, 37, 42, 47, 52 };
+	u8 ram[320] = { };
+	unsigned int val;
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(unity); i++)
+		ram[unity[i] * 5] = 0x20;
+
+	cxd_m(cxd, CXD_CODEC_EN, 0x00, 0x02);
+	cxd_m(cxd, CXD_CLK_HALT, 0x00, 0x08);
+	cxd_m(cxd, CXD_MEM_CTRL, 0x4c, 0xdf);
+	for (i = 0; i < 8; i++) {
+		cxd_w(cxd, CXD_MEM_ADDR, i * 8);
+		ret = regmap_raw_write(cxd->regmap, CXD_MEM_WDAT,
+				       &ram[i * 40], 40);
+		if (ret)
+			return ret;
+	}
+	cxd_m(cxd, CXD_MEM_CTRL, 0x0c, 0xdf);
+	cxd_m(cxd, CXD_CLK_HALT, 0x08, 0x08);
+	cxd_m(cxd, CXD_CODEC_EN, 0x02, 0x02);
+
+	/* Sony's check that the burst writes did not upset the chip */
+	ret = regmap_read(cxd->regmap, CXD_BLK_FREQ1, &val);
+	if (ret)
+		return ret;
+	return (val & 0xf0) ? 0 : -EIO;
+}
+
+static void cxd3778gf_apply_volume(struct cxd3778gf *cxd)
+{
+	const u8 *row = cxd->vol_table[cxd->volume];
+
+	cxd_w(cxd, CXD_SDIN1VOL, row[ROW_SDIN1]);
+	cxd_w(cxd, CXD_SDIN2VOL, row[ROW_SDIN2]);
+	cxd_w(cxd, CXD_PLAYVOL, row[ROW_PLAY]);
+	cxd_w(cxd, CXD_PHV_L, row[ROW_HPOUT]);
+	cxd_w(cxd, CXD_PHV_R, row[ROW_HPOUT]);
+	cxd_m(cxd, CXD_HPOUT2_CTRL3, row[ROW_HPOUT2_CTRL3], 0x03);
+	cxd_w(cxd, CXD_LINEOUT_VOL, row[ROW_LINEOUT]);
+	cxd_w(cxd, CXD_AINVOL, CXD_MUTE_CODE);
+}
+
+/* Sony's mute order: digital, then the amplifier, then the S-Master gain */
+static void cxd3778gf_mute(struct cxd3778gf *cxd)
+{
+	cxd_w(cxd, CXD_PLAYVOL, CXD_MUTE_CODE);
+	gpiod_set_value_cansleep(cxd->mute, 1);
+	msleep(30);
+	cxd_w(cxd, CXD_PHV_L, 0);
+	cxd_w(cxd, CXD_PHV_R, 0);
+	msleep(20);
+	cxd_w(cxd, CXD_LINEOUT_VOL, 0);
+	cxd_m(cxd, CXD_NS_PMUTE, 0x80, 0x80);
+}
+
+static void cxd3778gf_unmute(struct cxd3778gf *cxd)
+{
+	const u8 *row = cxd->vol_table[cxd->volume];
+
+	if (!cxd->have_vol)
+		return;
+
+	cxd_m(cxd, CXD_NS_PMUTE, 0x00, 0x80);
+	cxd_w(cxd, CXD_LINEOUT_VOL, row[ROW_LINEOUT]);
+	cxd_w(cxd, CXD_PHV_L, row[ROW_HPOUT]);
+	cxd_w(cxd, CXD_PHV_R, row[ROW_HPOUT]);
+	msleep(50);
+	gpiod_set_value_cansleep(cxd->mute, 0);
+	msleep(30);
+	cxd3778gf_apply_volume(cxd);
+}
+
+/* the S-Master headphone amplifier: charge pump, reference, then driver */
+static void cxd3778gf_hp_on(struct cxd3778gf *cxd)
+{
+	cxd_m(cxd, CXD_CLK_EN2, 0x20, 0x20);
+	cxd_m(cxd, CXD_CLK_EN1, 0x62, 0x62);
+	cxd_m(cxd, CXD_CLK_EN1, 0x08, 0x08);
+	cxd_m(cxd, CXD_CPCTL1, 0x04, 0x0f);
+	cxd_m(cxd, CXD_CPCTL1, 0x80, 0x80);
+	msleep(30);
+	cxd_m(cxd, CXD_CPCTL3, 0x00, 0x01);
+	cxd_m(cxd, CXD_DAMP_REF, 0x03, 0x03);
+	msleep(100);
+	cxd_m(cxd, CXD_DAMP_REF, 0x00, 0x02);
+	cxd_m(cxd, CXD_DAMP_VOL_CTRL1, 0x10, 0x10);
+
+	cxd_m(cxd, CXD_DAMP_VOL_CTRL1, 0x03, 0x03);
+	cxd_m(cxd, CXD_DAMP_VOL_CTRL2, 0x45, 0x45);
+	cxd_m(cxd, CXD_DAMP_VOL_CTRL3, 0x03, 0x03);
+	cxd_m(cxd, CXD_NS_PMUTE, 0x80, 0x80);
+	cxd_m(cxd, CXD_HPOUT2_CTRL1, 0x03, 0x03);	/* LDO */
+	usleep_range(5000, 6000);
+	cxd_m(cxd, CXD_NS_PMUTE, 0x00, 0x80);
+	cxd_m(cxd, CXD_HPOUT2_CTRL1, 0x0c, 0x0c);	/* driver */
+	cxd_m(cxd, CXD_HPOUT2_CTRL2, 0x10, 0x10);
+	cxd_m(cxd, CXD_HPOUT2_CTRL3, 0x01, 0x01);
+	cxd_m(cxd, CXD_HPOUT2_CTRL4, 0x0f, 0x0f);
+	cxd_m(cxd, CXD_PWM_CTRL0, 0x01, 0x83);
+	cxd_m(cxd, CXD_NS_CTRL, 0x40, 0xe0);
+	if (cxd->lr_reverse)
+		cxd_m(cxd, CXD_PWM_CTRL1, 0x20, 0x20);
+	usleep_range(10000, 11000);
+	cxd->hp_on = true;
+}
+
+static void cxd3778gf_hp_off(struct cxd3778gf *cxd)
+{
+	cxd_m(cxd, CXD_PWM_CTRL1, 0x00, 0x20);
+	cxd_m(cxd, CXD_PWM_CTRL0, 0x81, 0x83);
+	cxd_m(cxd, CXD_HPOUT2_CTRL1, 0x00, 0x0c);
+	cxd_m(cxd, CXD_NS_PMUTE, 0x80, 0x80);
+	cxd_m(cxd, CXD_HPOUT2_CTRL1, 0x00, 0x03);
+	cxd_m(cxd, CXD_DAMP_VOL_CTRL1, 0x00, 0x03);
+
+	cxd_m(cxd, CXD_CPCTL3, 0x01, 0x01);
+	msleep(30);
+	cxd_m(cxd, CXD_CPCTL1, 0x00, 0x80);
+	cxd_m(cxd, CXD_CLK_EN1, 0x00, 0x08);
+	cxd->hp_on = false;
+}
+
+/* Sony's change_external_osc(): move to the other crystal's family */
+static void cxd3778gf_set_osc(struct cxd3778gf *cxd, bool osc48)
+{
+	unsigned int en0, en1, en2;
+	u8 bit = osc48 ? 0x20 : 0x10, other = osc48 ? 0x10 : 0x20;
+
+	if (cxd->osc48 == osc48)
+		return;
+
+	cxd_m(cxd, CXD_OSC_ON, bit, bit);
+	cxd_m(cxd, CXD_OSC_EN, bit, bit);
+	cxd_m(cxd, CXD_CODEC_EN, 0x00, 0x03);
+	cxd_m(cxd, CXD_SD_ENABLE, 0x00, 0x44);
+	cxd_w(cxd, CXD_PLAYVOL, CXD_MUTE_CODE);
+	cxd_m(cxd, CXD_NS_PMUTE, 0x80, 0x80);
+	usleep_range(5000, 6000);
+	cxd_w(cxd, CXD_LINEOUT_VOL, 0);
+
+	regmap_read(cxd->regmap, CXD_CLK_EN0, &en0);
+	regmap_read(cxd->regmap, CXD_CLK_EN1, &en1);
+	regmap_read(cxd->regmap, CXD_CLK_EN2, &en2);
+	cxd_w(cxd, CXD_CLK_EN0, en0 & 0xc0);
+	cxd_w(cxd, CXD_CLK_EN1, en1 & 0x0a);
+	cxd_w(cxd, CXD_CLK_EN2, en2 & 0x20);
+	cxd_m(cxd, CXD_SW_XRST0, 0x00, 0x03);
+
+	cxd_m(cxd, CXD_OSC_SEL, osc48 ? 0x11 : 0x01, 0x11);
+	cxd_m(cxd, CXD_OSC_EN, 0x00, other);
+	cxd_m(cxd, CXD_OSC_ON, 0x00, other);
+
+	cxd_m(cxd, CXD_SW_XRST0, 0x03, 0x03);
+	cxd_w(cxd, CXD_CLK_EN0, en0);
+	cxd_w(cxd, CXD_CLK_EN1, en1);
+	cxd_w(cxd, CXD_CLK_EN2, en2);
+
+	cxd_m(cxd, CXD_NS_PMUTE, 0x00, 0x80);
+	usleep_range(5000, 6000);
+	cxd_m(cxd, CXD_SD_ENABLE, 0x04, 0x04);
+	cxd_m(cxd, CXD_CODEC_EN, 0x02, 0x03);
+	cxd->osc48 = osc48;
+}
+
+static int cxd3778gf_hw_params(struct snd_pcm_substream *substream,
+			       struct snd_pcm_hw_params *params,
+			       struct snd_soc_dai *dai)
+{
+	struct cxd3778gf *cxd = snd_soc_component_get_drvdata(dai->component);
+	unsigned int rate = params_rate(params), mode, mask;
+
+	switch (params_width(params)) {
+	case 16:
+		mask = 0xf0;
+		break;
+	case 24:
+		mask = 0xfc;
+		break;
+	case 32:
+		mask = 0xff;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	if (rate <= 48000)
+		mode = 0;
+	else if (rate <= 96000)
+		mode = 1;
+	else
+		mode = 2;
+
+	cxd3778gf_set_osc(cxd, rate % 8000 == 0);
+
+	/* Sony's change_sample_rate() */
+	cxd_m(cxd, CXD_SD_ENABLE, 0x00, 0x04);
+	cxd_m(cxd, CXD_CLK_EN0, 0x00, 0x01);
+	cxd_m(cxd, CXD_SW_XRST0, 0x00, 0x01);
+	cxd_m(cxd, CXD_SD1_MODE, mode, 0x07);
+	cxd_m(cxd, CXD_SW_XRST0, 0x01, 0x01);
+	cxd_m(cxd, CXD_CLK_EN0, 0x01, 0x01);
+	cxd_m(cxd, CXD_SD_ENABLE, 0x04, 0x04);
+
+	cxd_w(cxd, CXD_SD1_MASK, mask);
+	return 0;
+}
+
+static int cxd3778gf_prepare(struct snd_pcm_substream *substream,
+			     struct snd_soc_dai *dai)
+{
+	struct cxd3778gf *cxd = snd_soc_component_get_drvdata(dai->component);
+
+	/* BCK and LRCK out: the codec is the clock master */
+	cxd_m(cxd, CXD_SD_ENABLE, 0x00, 0x01);
+	cxd_m(cxd, CXD_CLK_OUTPUT, 0x11, 0x11);
+	cxd_m(cxd, CXD_SD_ENABLE, 0x01, 0x01);
+
+	if (!cxd->hp_on) {
+		cxd_w(cxd, CXD_SR_PLAY3, 0x7f);
+		cxd3778gf_hp_on(cxd);
+		cxd3778gf_unmute(cxd);
+	}
+	return 0;
+}
+
+static void cxd3778gf_shutdown(struct snd_pcm_substream *substream,
+			       struct snd_soc_dai *dai)
+{
+	struct cxd3778gf *cxd = snd_soc_component_get_drvdata(dai->component);
+
+	if (cxd->hp_on) {
+		cxd3778gf_mute(cxd);
+		cxd3778gf_hp_off(cxd);
+	}
+	cxd_m(cxd, CXD_CLK_OUTPUT, 0x00, 0x11);
+	cxd_w(cxd, CXD_SR_PLAY3, 0x01);
+}
+
+static int cxd3778gf_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
+{
+	if ((fmt & SND_SOC_DAIFMT_FORMAT_MASK) != SND_SOC_DAIFMT_I2S ||
+	    (fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) != SND_SOC_DAIFMT_CBP_CFP)
+		return -EINVAL;
+	return 0;
+}
+
+static const struct snd_soc_dai_ops cxd3778gf_dai_ops = {
+	.hw_params	= cxd3778gf_hw_params,
+	.prepare	= cxd3778gf_prepare,
+	.shutdown	= cxd3778gf_shutdown,
+	.set_fmt	= cxd3778gf_set_fmt,
+};
+
+static struct snd_soc_dai_driver cxd3778gf_dai = {
+	.name = "cxd3778gf-hifi",
+	.playback = {
+		.stream_name = "Playback",
+		.channels_min = 2,
+		.channels_max = 2,
+		.rates = SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_48000 |
+			 SNDRV_PCM_RATE_88200 | SNDRV_PCM_RATE_96000 |
+			 SNDRV_PCM_RATE_176400 | SNDRV_PCM_RATE_192000,
+		.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE |
+			   SNDRV_PCM_FMTBIT_S32_LE,
+	},
+	.ops = &cxd3778gf_dai_ops,
+};
+
+static int cxd3778gf_vol_info(struct snd_kcontrol *kcontrol,
+			      struct snd_ctl_elem_info *uinfo)
+{
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = 1;
+	uinfo->value.integer.min = 0;
+	uinfo->value.integer.max = VOL_STEPS - 1;
+	return 0;
+}
+
+static int cxd3778gf_vol_get(struct snd_kcontrol *kcontrol,
+			     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct cxd3778gf *cxd = snd_soc_component_get_drvdata(c);
+
+	ucontrol->value.integer.value[0] = cxd->volume;
+	return 0;
+}
+
+static int cxd3778gf_vol_put(struct snd_kcontrol *kcontrol,
+			     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct cxd3778gf *cxd = snd_soc_component_get_drvdata(c);
+	long v = ucontrol->value.integer.value[0];
+
+	if (v < 0 || v >= VOL_STEPS)
+		return -EINVAL;
+	if (v == cxd->volume)
+		return 0;
+
+	cxd->volume = v;
+	if (cxd->hp_on && cxd->have_vol)
+		cxd3778gf_apply_volume(cxd);
+	return 1;
+}
+
+static const struct snd_kcontrol_new cxd3778gf_controls[] = {
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Headphone Playback Volume",
+		.info = cxd3778gf_vol_info,
+		.get = cxd3778gf_vol_get,
+		.put = cxd3778gf_vol_put,
+	},
+};
+
+/*
+ * The output stages are sequenced by the DAI ops (prepare/shutdown), so
+ * DAPM only needs a complete path from the playback stream to an output
+ * endpoint: without one it keeps the CPU side of the link (the AFE
+ * interconnect) powered down and no data reaches SDIN1.
+ */
+static const struct snd_soc_dapm_widget cxd3778gf_widgets[] = {
+	SND_SOC_DAPM_AIF_IN("SDIN1", "Playback", 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_OUTPUT("HPOUT"),
+};
+
+static const struct snd_soc_dapm_route cxd3778gf_routes[] = {
+	{ "HPOUT", NULL, "SDIN1" },
+};
+
+static const struct snd_soc_component_driver cxd3778gf_component = {
+	.dapm_widgets = cxd3778gf_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(cxd3778gf_widgets),
+	.dapm_routes = cxd3778gf_routes,
+	.num_dapm_routes = ARRAY_SIZE(cxd3778gf_routes),
+	.controls = cxd3778gf_controls,
+	.num_controls = ARRAY_SIZE(cxd3778gf_controls),
+	.endianness = 1,
+};
+
+static void cxd3778gf_disable(void *data)
+{
+	cxd3778gf_power_off(data);
+}
+
+static int cxd3778gf_i2c_probe(struct i2c_client *client)
+{
+	struct device *dev = &client->dev;
+	const struct firmware *fw;
+	struct cxd3778gf *cxd;
+	unsigned int id, rev;
+	int ret;
+
+	cxd = devm_kzalloc(dev, sizeof(*cxd), GFP_KERNEL);
+	if (!cxd)
+		return -ENOMEM;
+	cxd->dev = dev;
+	cxd->volume = VOL_DEFAULT;
+	cxd->lr_reverse = of_property_read_bool(dev->of_node,
+						"sony,lr-reverse");
+	i2c_set_clientdata(client, cxd);
+
+	cxd->regmap = devm_regmap_init_i2c(client, &cxd3778gf_regmap);
+	if (IS_ERR(cxd->regmap))
+		return PTR_ERR(cxd->regmap);
+
+	/* the reset and mute GPIOs are active low: assert both at once */
+	cxd->mute = devm_gpiod_get(dev, "mute", GPIOD_OUT_HIGH);
+	if (IS_ERR(cxd->mute))
+		return PTR_ERR(cxd->mute);
+	cxd->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+	if (IS_ERR(cxd->reset))
+		return PTR_ERR(cxd->reset);
+	cxd->vl_en = devm_gpiod_get(dev, "vl-enable", GPIOD_OUT_LOW);
+	if (IS_ERR(cxd->vl_en))
+		return PTR_ERR(cxd->vl_en);
+	cxd->avdd_en = devm_gpiod_get(dev, "avdd-enable", GPIOD_OUT_LOW);
+	if (IS_ERR(cxd->avdd_en))
+		return PTR_ERR(cxd->avdd_en);
+	cxd->ldo_en = devm_gpiod_get(dev, "ldo-enable", GPIOD_OUT_LOW);
+	if (IS_ERR(cxd->ldo_en))
+		return PTR_ERR(cxd->ldo_en);
+
+	cxd->supplies[0].supply = "vibr";
+	cxd->supplies[1].supply = "vmch";
+	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(cxd->supplies),
+				      cxd->supplies);
+	if (ret)
+		return ret;
+
+	ret = firmware_request_nowarn(&fw, VOL_FW, dev);
+	if (!ret) {
+		if (fw->size == sizeof(cxd->vol_table)) {
+			memcpy(cxd->vol_table, fw->data, fw->size);
+			cxd->have_vol = true;
+		}
+		release_firmware(fw);
+	}
+	if (!cxd->have_vol)
+		dev_warn(dev, "no volume table %s: output stays muted\n",
+			 VOL_FW);
+
+	ret = cxd3778gf_power_on(cxd);
+	if (ret)
+		return dev_err_probe(dev, ret, "power on\n");
+	ret = devm_add_action_or_reset(dev, cxd3778gf_disable, cxd);
+	if (ret)
+		return ret;
+
+	ret = regmap_read(cxd->regmap, CXD_DEVICE_ID, &id);
+	if (!ret)
+		ret = regmap_read(cxd->regmap, CXD_REVISION_ID, &rev);
+	if (ret)
+		return dev_err_probe(dev, ret, "no answer from the codec\n");
+	if (id != 0x2b)
+		return dev_err_probe(dev, -ENODEV, "device id 0x%02x\n", id);
+	dev_info(dev, "revision 0x%02x\n", rev);
+
+	cxd3778gf_init_chip(cxd);
+	ret = cxd3778gf_load_flat_tone(cxd);
+	if (ret)
+		return dev_err_probe(dev, ret, "tone RAM\n");
+
+	return devm_snd_soc_register_component(dev, &cxd3778gf_component,
+					       &cxd3778gf_dai, 1);
+}
+
+static const struct of_device_id cxd3778gf_of_match[] = {
+	{ .compatible = "sony,cxd3778gf" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, cxd3778gf_of_match);
+
+static struct i2c_driver cxd3778gf_i2c_driver = {
+	.driver = {
+		.name = "cxd3778gf",
+		.of_match_table = cxd3778gf_of_match,
+	},
+	.probe = cxd3778gf_i2c_probe,
+};
+module_i2c_driver(cxd3778gf_i2c_driver);
+
+MODULE_DESCRIPTION("Sony CXD3778GF audio codec driver");
+MODULE_FIRMWARE(VOL_FW);
+MODULE_LICENSE("GPL");
