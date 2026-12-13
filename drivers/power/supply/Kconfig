@@ -786,6 +786,19 @@ config CHARGER_BQ24190
 	help
 	  Say Y to enable support for the TI BQ24190 battery charger.
 
+config CHARGER_BQ24262
+	tristate "TI BQ24262 battery charger driver"
+	depends on I2C
+	depends on IIO
+	depends on GPIOLIB || COMPILE_TEST
+	select REGMAP_I2C
+	help
+	  Say Y to enable support for the TI BQ24262 single-cell Li-ion
+	  charger, as in the Sony NW-A45. It sets the charge limits from the
+	  battery description, stops charging when the battery is too hot,
+	  too cold or has charged for 9 hours, and reports the battery's
+	  voltage and capacity from an ADC.
+
 config CHARGER_BQ24257
 	tristate "TI BQ24250/24251/24257 battery charger driver"
 	depends on I2C
