@@ -575,8 +575,13 @@
 	pinctrl-0 = <&mmc1_pins_default>;
 	pinctrl-1 = <&mmc1_pins_uhs>;
 	bus-width = <4>;
-	max-frequency = <50000000>;
+	/* MSDC30_1 runs at 200 MHz: SDR50 (100 MHz) is the fastest it divides to */
+	max-frequency = <100000000>;
 	cap-sd-highspeed;
+	sd-uhs-sdr12;
+	sd-uhs-sdr25;
+	sd-uhs-sdr50;
+	sd-uhs-ddr50;
 	cd-gpios = <&pio 101 GPIO_ACTIVE_LOW>;
 	disable-wp;
 	vmmc-supply = <&sd_vcc>;
