@@ -36,7 +36,7 @@
 		 * console: same "DBGC" header, so U-Boot prints it after a
 		 * watchdog reset (panic) and "fastboot oem console" reads it.
 		 */
-		bootargs = "earlycon clk_ignore_unused console=ttyS0,921600 console=tty0 ramoops.mem_address=0x10dc00 ramoops.mem_size=0x1c00 ramoops.console_size=0x1c00 ramoops.record_size=0 ramoops.pmsg_size=0 ramoops.ftrace_size=0 ramoops.mem_type=1";
+		bootargs = "earlycon clk_ignore_unused pd_ignore_unused console=ttyS0,921600 console=tty0 ramoops.mem_address=0x10dc00 ramoops.mem_size=0x1c00 ramoops.console_size=0x1c00 ramoops.record_size=0 ramoops.pmsg_size=0 ramoops.ftrace_size=0 ramoops.mem_type=1";
 
 		/*
 		 * U-Boot leaves the panel scanning this RGB565 buffer at the
@@ -49,6 +49,7 @@
 			height = <800>;
 			stride = <(480 * 2)>;
 			format = "r5g6b5";
+			power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
 		};
 	};
 
@@ -75,6 +76,16 @@
 	};
 
 	reserved-memory {
+		/*
+		 * The CONSYS window into DRAM (firmware state, dumps): 1 MiB on a
+		 * 1 MiB boundary, as infracfg's remap register needs
+		 */
+		consys_mem: consys {
+			size = <0x100000>;
+			alignment = <0x100000>;
+			no-map;
+		};
+
 		/* U-Boot's frame buffer reservation (KERNEL_FB_SIZE below the top) */
 		framebuffer@9dd00000 {
 			reg = <0x9dd00000 0x600000>;
@@ -126,6 +137,77 @@
 
 &uart0 {
 	status = "okay";
+};
+
+&btif {
+	status = "okay";
+
+	bluetooth {
+		compatible = "mediatek,mt8590-bluetooth";
+		power-domains = <&scpsys MT2701_POWER_DOMAIN_CONN>;
+		clocks = <&infracfg CLK_INFRA_CONNMCU>;
+		clock-names = "mcu";
+		resets = <&watchdog MT2701_TOPRGU_CONN_MCU_RST>;
+		reset-names = "mcu";
+		mediatek,infracfg = <&infracfg>;
+		memory-region = <&consys_mem>;
+		vcn18-supply = <&mt6323_vcn18_reg>;
+		vcn28-supply = <&mt6323_vcn28_reg>;
+		vcn33-bt-supply = <&mt6323_vcn33_bt_reg>;
+		vcn33-wifi-supply = <&mt6323_vcn33_wifi_reg>;
+		firmware-name = "ROMv2_lm_patch_1_0_hdr.bin",
+				"ROMv2_lm_patch_1_1_hdr.bin";
+	};
+};
+
+/*
+ * MT6323 PMIC. Only the connectivity LDOs are described: a regulator
+ * the kernel does not know about is left as the preloader set it, while
+ * a described one that nothing uses would be switched off.
+ */
+&pwrap {
+	status = "okay";
+
+	pmic: pmic {
+		compatible = "mediatek,mt6323";
+		/* The vendor's default (pmic_mt6323.c); the A45's DCT leaves it out */
+		interrupt-parent = <&pio>;
+		interrupts = <150 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+
+		regulators {
+			compatible = "mediatek,mt6323-regulator";
+
+			mt6323_vcn28_reg: ldo_vcn28 {
+				regulator-name = "vcn28";
+				regulator-min-microvolt = <2800000>;
+				regulator-max-microvolt = <2800000>;
+				regulator-enable-ramp-delay = <185>;
+			};
+
+			mt6323_vcn33_bt_reg: ldo_vcn33_bt {
+				regulator-name = "vcn33_bt";
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-enable-ramp-delay = <185>;
+			};
+
+			mt6323_vcn33_wifi_reg: ldo_vcn33_wifi {
+				regulator-name = "vcn33_wifi";
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-enable-ramp-delay = <185>;
+			};
+
+			mt6323_vcn18_reg: ldo_vcn18 {
+				regulator-name = "vcn18";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-enable-ramp-delay = <216>;
+			};
+		};
+	};
 };
 
 /* Device only: VBUS/ID detection is the PMIC's and has no driver yet */
