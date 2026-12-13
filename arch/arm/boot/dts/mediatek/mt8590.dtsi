@@ -13,6 +13,8 @@
 
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/phy/phy.h>
+#include "mt2701-pinfunc.h"
 
 / {
 	#address-cells = <1>;
@@ -78,6 +80,14 @@
 		#clock-cells = <0>;
 		clock-frequency = <200000000>;
 		clock-output-names = "msdc3_src";
+	};
+
+	/* UNIVPLL / 48 for the USB PHY; U-Boot enables UNIVPLL */
+	usb_phy48m: oscillator-48m {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <48000000>;
+		clock-output-names = "usb_phy48m";
 	};
 
 	timer {
@@ -153,8 +163,8 @@
 			compatible = "mediatek,mt2701-uart", "mediatek,mt6577-uart";
 			reg = <0x11002000 0x400>;
 			interrupts = <GIC_SPI 51 IRQ_TYPE_LEVEL_LOW>;
-			clocks = <&clk26m>;
-			clock-names = "baud";
+			clocks = <&clk26m>, <&clk26m>;
+			clock-names = "baud", "bus";
 			status = "disabled";
 		};
 
@@ -162,8 +172,8 @@
 			compatible = "mediatek,mt2701-uart", "mediatek,mt6577-uart";
 			reg = <0x11003000 0x400>;
 			interrupts = <GIC_SPI 52 IRQ_TYPE_LEVEL_LOW>;
-			clocks = <&clk26m>;
-			clock-names = "baud";
+			clocks = <&clk26m>, <&clk26m>;
+			clock-names = "baud", "bus";
 			status = "disabled";
 		};
 
@@ -171,8 +181,8 @@
 			compatible = "mediatek,mt2701-uart", "mediatek,mt6577-uart";
 			reg = <0x11004000 0x400>;
 			interrupts = <GIC_SPI 53 IRQ_TYPE_LEVEL_LOW>;
-			clocks = <&clk26m>;
-			clock-names = "baud";
+			clocks = <&clk26m>, <&clk26m>;
+			clock-names = "baud", "bus";
 			status = "disabled";
 		};
 
@@ -180,9 +190,41 @@
 			compatible = "mediatek,mt2701-uart", "mediatek,mt6577-uart";
 			reg = <0x11005000 0x400>;
 			interrupts = <GIC_SPI 54 IRQ_TYPE_LEVEL_LOW>;
-			clocks = <&clk26m>;
-			clock-names = "baud";
+			clocks = <&clk26m>, <&clk26m>;
+			clock-names = "baud", "bus";
 			status = "disabled";
+		};
+
+		/*
+		 * USB0 device port (fastboot in U-Boot). U-Boot ungates PERI
+		 * USB0 and enables UNIVPLL, so the clocks are placeholders.
+		 */
+		usb0: usb@11200000 {
+			compatible = "mediatek,mt2701-musb", "mediatek,mtk-musb";
+			reg = <0x11200000 0x1000>;
+			interrupts = <GIC_SPI 32 IRQ_TYPE_LEVEL_LOW>;
+			interrupt-names = "mc";
+			phys = <&u2port0 PHY_TYPE_USB2>;
+			clocks = <&clk26m>, <&clk26m>, <&clk26m>;
+			clock-names = "main", "mcu", "univpll";
+			status = "disabled";
+		};
+
+		u2phy: t-phy@11210000 {
+			compatible = "mediatek,mt2701-tphy",
+				     "mediatek,generic-tphy-v1";
+			reg = <0x11210000 0x800>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges;
+			status = "disabled";
+
+			u2port0: usb-phy@11210800 {
+				reg = <0x11210800 0x100>;
+				clocks = <&usb_phy48m>;
+				clock-names = "ref";
+				#phy-cells = <1>;
+			};
 		};
 
 		/*
