@@ -66,6 +66,14 @@
 	 * The vendor ran it at about 76 kHz; duty 100/300 of 1023 were its
 	 * minimum and default.
 	 */
+	sound {
+		compatible = "mediatek,mt2701-cxd3778gf-machine";
+		mediatek,platform = <&afe>;
+		mediatek,audio-codec = <&cxd3778gf>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&i2s0_pins>;
+	};
+
 	backlight: backlight {
 		compatible = "pwm-backlight";
 		pwms = <&bls 0 13000>;
@@ -117,6 +125,30 @@
 
 &pio {
 	/* bias as the boot loader leaves it (board pull-ups) */
+	i2c0_pins: i2c0-default {
+		pins-bus {
+			pinmux = <MT2701_PIN_75_SDA0__FUNC_SDA0>,
+				 <MT2701_PIN_76_SCL0__FUNC_SCL0>;
+		};
+	};
+
+	/* I2S0 to the codec, which drives BCK and LRCK */
+	i2s0_pins: i2s0-default {
+		pins-i2s {
+			pinmux = <MT2701_PIN_49_I2S0_DATA__FUNC_I2S0_DATA>,
+				 <MT2701_PIN_72_I2S0_DATA_IN__FUNC_I2S0_DATA_IN>,
+				 <MT2701_PIN_73_I2S0_LRCK__FUNC_I2S0_LRCK>,
+				 <MT2701_PIN_74_I2S0_BCK__FUNC_I2S0_BCK>;
+		};
+	};
+
+	/* UCON_I2C_XMASTER: high gives the codec's I2C to the SoC, not the MCU */
+	ucon-i2c-xmaster-hog {
+		gpio-hog;
+		gpios = <48 GPIO_ACTIVE_HIGH>;
+		output-high;
+	};
+
 	i2c1_pins: i2c1-default {
 		pins-bus {
 			pinmux = <MT2701_PIN_57_SDA1__FUNC_SDA1>,
@@ -168,8 +200,39 @@
 	status = "okay";
 };
 
+&afe {
+	status = "okay";
+};
+
 &bls {
 	status = "okay";
+};
+
+&i2c0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c0_pins>;
+	clock-frequency = <400000>;
+	status = "okay";
+
+	/*
+	 * The Sony CXD3778GF audio codec with S-Master headphone amplifier.
+	 * Also on this bus: a Kinetis MKL17Z32 MCU at 0x10 ("UCON"), which
+	 * can take the codec over (GPIO48 low); not used here.
+	 */
+	cxd3778gf: codec@4e {
+		compatible = "sony,cxd3778gf";
+		#sound-dai-cells = <0>;
+		reg = <0x4e>;
+		vl-enable-gpios = <&pio 120 GPIO_ACTIVE_HIGH>;
+		avdd-enable-gpios = <&pio 8 GPIO_ACTIVE_HIGH>;
+		ldo-enable-gpios = <&pio 19 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&pio 201 GPIO_ACTIVE_LOW>;
+		mute-gpios = <&pio 7 GPIO_ACTIVE_LOW>;
+		/* the board swaps the S-Master left and right outputs */
+		sony,lr-reverse;
+		vibr-supply = <&mt6323_vibr_reg>;
+		vmch-supply = <&mt6323_vmch_reg>;
+	};
 };
 
 &i2c1 {
@@ -281,6 +344,19 @@
 				regulator-min-microvolt = <3300000>;
 				regulator-max-microvolt = <3300000>;
 				regulator-enable-ramp-delay = <185>;
+			};
+
+			/* audio codec supplies, switched by its driver */
+			mt6323_vibr_reg: ldo_vibr {
+				regulator-name = "vibr";
+				regulator-min-microvolt = <2800000>;
+				regulator-max-microvolt = <2800000>;
+			};
+
+			mt6323_vmch_reg: ldo_vmch {
+				regulator-name = "vmch";
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
 			};
 
 			mt6323_vcn18_reg: ldo_vcn18 {
