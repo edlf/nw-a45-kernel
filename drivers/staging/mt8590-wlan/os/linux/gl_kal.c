@@ -4533,6 +4533,38 @@ kalIndicateMgmtTxStatus (
 } /* kalIndicateMgmtTxStatus */
 
 
+/*----------------------------------------------------------------------------*/
+/*!
+* \brief Ask wpa_supplicant to run SAE with the AP we are joining (cfg80211
+*        external authentication). Its frames come back through mgmt_tx, its
+*        verdict through the external_auth operation.
+*
+* \return 0, or a negative error if userspace cannot do it
+*/
+/*----------------------------------------------------------------------------*/
+INT_32
+kalExternalAuthRequest (
+    IN P_GLUE_INFO_T prGlueInfo,
+    IN PUINT_8 pucBssid
+    )
+{
+    P_CONNECTION_SETTINGS_T prConnSettings = &prGlueInfo->prAdapter->rWifiVar.rConnSettings;
+    struct cfg80211_external_auth_params params = {
+        .action = NL80211_EXTERNAL_AUTH_START,
+        .key_mgmt_suite = WLAN_AKM_SUITE_SAE,
+    };
+    int err;
+
+    memcpy(params.bssid, pucBssid, ETH_ALEN);
+    params.ssid.ssid_len = min_t(u8, prConnSettings->ucSSIDLen, IEEE80211_MAX_SSID_LEN);
+    memcpy(params.ssid.ssid, prConnSettings->aucSSID, params.ssid.ssid_len);
+
+    err = cfg80211_external_auth_request(prGlueInfo->prDevHandler, &params, GFP_ATOMIC);
+    if (err)
+        DBGLOG(SAA, ERROR, ("SAE: no external authentication in userspace (%d)\n", err));
+    return err;
+}
+
 VOID
 kalIndicateRxMgmtFrame (
     IN P_GLUE_INFO_T prGlueInfo,

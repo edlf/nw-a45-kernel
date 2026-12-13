@@ -739,6 +739,12 @@ authCheckRxAuthFrameTransSeq (
     //WLAN_GET_FIELD_16(&prAuthFrame->u2AuthTransSeqNo, &u2RxTransactionSeqNum);
     u2RxTransactionSeqNum = prAuthFrame->u2AuthTransSeqNo; // NOTE(Kevin): Optimized for ARM
 
+    /* SAE numbers commit 1 and confirm 2 in both directions */
+    if (prAuthFrame->u2AuthAlgNum == AUTH_ALGORITHM_NUM_SAE) {
+        saaFsmRunEventRxSaeAuth(prAdapter, prSwRfb);
+        return WLAN_STATUS_SUCCESS;
+    }
+
     switch (u2RxTransactionSeqNum) {
     case AUTH_TRANSACTION_SEQ_2:
     case AUTH_TRANSACTION_SEQ_4:

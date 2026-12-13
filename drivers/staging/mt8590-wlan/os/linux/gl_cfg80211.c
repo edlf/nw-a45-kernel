@@ -918,12 +918,23 @@ mtk_cfg80211_connect (
 	prGlueInfo->rWpaInfo.u4CipherPairwise = IW_AUTH_CIPHER_NONE;
 	prGlueInfo->rWpaInfo.u4AuthAlg = IW_AUTH_ALG_OPEN_SYSTEM;
 #if CFG_SUPPORT_802_11W
-	prGlueInfo->rWpaInfo.u4Mfp = IW_AUTH_MFP_DISABLED;
+	switch (sme->mfp) {
+	case NL80211_MFP_REQUIRED:
+		prGlueInfo->rWpaInfo.u4Mfp = IW_AUTH_MFP_REQUIRED;
+		break;
+	case NL80211_MFP_OPTIONAL:
+		prGlueInfo->rWpaInfo.u4Mfp = IW_AUTH_MFP_OPTIONAL;
+		break;
+	default:
+		prGlueInfo->rWpaInfo.u4Mfp = IW_AUTH_MFP_DISABLED;
+		break;
+	}
 #endif
+	prGlueInfo->prAdapter->rWifiVar.rConnSettings.fgSae = FALSE;
 
     if (sme->crypto.wpa_versions & NL80211_WPA_VERSION_1)
         prGlueInfo->rWpaInfo.u4WpaVersion = IW_AUTH_WPA_VERSION_WPA;
-    else if (sme->crypto.wpa_versions & NL80211_WPA_VERSION_2)
+    else if (sme->crypto.wpa_versions & (NL80211_WPA_VERSION_2 | NL80211_WPA_VERSION_3))
         prGlueInfo->rWpaInfo.u4WpaVersion = IW_AUTH_WPA_VERSION_WPA2;
     else
         prGlueInfo->rWpaInfo.u4WpaVersion = IW_AUTH_WPA_VERSION_DISABLED;
@@ -1013,6 +1024,13 @@ mtk_cfg80211_connect (
             case WLAN_AKM_SUITE_PSK:
             eAuthMode = AUTH_MODE_WPA2_PSK;
             break;
+            case WLAN_AKM_SUITE_SAE:
+                /* wpa_supplicant must run SAE for us: it says it can */
+                if (!(sme->flags & CONNECT_REQ_EXTERNAL_AUTH_SUPPORT))
+                    return -EOPNOTSUPP;
+                eAuthMode = AUTH_MODE_WPA2_PSK;
+                prGlueInfo->prAdapter->rWifiVar.rConnSettings.fgSae = TRUE;
+                break;
             default:
                 DBGLOG(REQ, WARN, ("invalid cipher group (%d)\n",
                        sme->crypto.cipher_group));

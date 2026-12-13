@@ -1447,7 +1447,7 @@ assocSendDisAssocFrame (
     if (rsnCheckBipKeyInstalled(prAdapter, prStaRec)) {
         P_WLAN_DISASSOC_FRAME_T prDisassocFrame;
 
-        prDisassocFrame = (P_WLAN_DEAUTH_FRAME_T)(PUINT_8)((UINT_32)(prMsduInfo->prPacket) + MAC_TX_RESERVED_FIELD);
+        prDisassocFrame = (P_WLAN_DISASSOC_FRAME_T)(PUINT_8)((UINT_32)(prMsduInfo->prPacket) + MAC_TX_RESERVED_FIELD);
 
         prDisassocFrame->u2FrameCtrl |= MASK_FC_PROTECTED_FRAME;
         DBGLOG(TX, WARN, ("assocSendDisAssocFrame with protection\n"));
