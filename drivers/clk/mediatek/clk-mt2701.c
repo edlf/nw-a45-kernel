@@ -949,7 +949,7 @@ static const struct mtk_pll_data apmixed_plls[] = {
 		  HAVE_RST_BAR | PLL_AO, 7, 0x220, 4, 0x0, 0x224, 14),
 	PLL(CLK_APMIXED_MMPLL, "mmpll", 0x230, 0x23c, 0, 0,
 				21, 0x230, 4, 0x0, 0x234, 0),
-	PLL(CLK_APMIXED_MSDCPLL, "msdcpll", 0x240, 0x24c, 0x00000001, 0,
+	PLL(CLK_APMIXED_MSDCPLL, "msdcpll", 0x240, 0x24c, 0x00000001, PLL_AO,
 				21, 0x240, 4, 0x0, 0x244, 0),
 	PLL(CLK_APMIXED_TVDPLL, "tvdpll", 0x250, 0x25c, 0x00000001, 0,
 				21, 0x250, 4, 0x0, 0x254, 0),
