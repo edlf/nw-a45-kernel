@@ -331,6 +331,56 @@
 				       <3765000 25>, <3714000 13>,
 				       <3559000 7>, <3350000 0>;
 	};
+
+	/*
+	 * Side buttons: two resistor ladders on SoC AUXADC channels 0 and 1,
+	 * which idle at the 1.5 V full scale. Voltages measured on the player.
+	 */
+	keys-playback {
+		compatible = "adc-keys";
+		io-channels = <&auxadc 0>;
+		io-channel-names = "buttons";
+		keyup-threshold-microvolt = <1500000>;
+		poll-interval = <50>;
+
+		button-play {
+			label = "play";
+			linux,code = <KEY_PLAYPAUSE>;
+			press-threshold-microvolt = <0>;
+		};
+
+		button-next {
+			label = "next";
+			linux,code = <KEY_NEXTSONG>;
+			press-threshold-microvolt = <166000>;
+		};
+
+		button-previous {
+			label = "previous";
+			linux,code = <KEY_PREVIOUSSONG>;
+			press-threshold-microvolt = <305000>;
+		};
+	};
+
+	keys-volume {
+		compatible = "adc-keys";
+		io-channels = <&auxadc 1>;
+		io-channel-names = "buttons";
+		keyup-threshold-microvolt = <1500000>;
+		poll-interval = <50>;
+
+		button-volume-down {
+			label = "volume down";
+			linux,code = <KEY_VOLUMEDOWN>;
+			press-threshold-microvolt = <0>;
+		};
+
+		button-volume-up {
+			label = "volume up";
+			linux,code = <KEY_VOLUMEUP>;
+			press-threshold-microvolt = <168000>;
+		};
+	};
 };
 
 &i2c2 {
