@@ -396,6 +396,27 @@ saaFsmSteps (
                     /* Update Station Record - Class 1 Flag */
                     cnmStaRecChangeState(prAdapter, prStaRec, STA_STATE_1);
 
+                    if (prStaRec->ucAuthAlgNum == AUTH_ALGORITHM_NUM_SAE) {
+                        /* wpa_supplicant runs SAE: wait for its verdict */
+                        if (kalExternalAuthRequest(prAdapter->prGlueInfo,
+                                                   prStaRec->aucMacAddr)) {
+                            prStaRec->u2StatusCode = STATUS_CODE_AUTH_TIMEOUT;
+                            eNextState = AA_STATE_IDLE;
+                            fgIsTransition = TRUE;
+                            break;
+                        }
+                        cnmTimerInitTimer(prAdapter,
+                                &prStaRec->rTxReqDoneOrRxRespTimer,
+                                (PFN_MGMT_TIMEOUT_FUNC)saaFsmRunEventRxRespTimeOut,
+                                (UINT_32)prStaRec);
+                        cnmTimerStartTimer(prAdapter,
+                                &prStaRec->rTxReqDoneOrRxRespTimer,
+                                SAA_SAE_TIMEOUT_MSEC);
+                        eNextState = SAA_STATE_WAIT_AUTH2;
+                        fgIsTransition = TRUE;
+                        break;
+                    }
+
 #if !CFG_SUPPORT_AAA
                     if (authSendAuthFrame(prAdapter,
                                 prStaRec,
@@ -1143,6 +1164,73 @@ saaFsmRunEventRxAuth (
 
     return;
 } /* end of saaFsmRunEventRxAuth() */
+
+
+/*----------------------------------------------------------------------------*/
+/*!
+* @brief An SAE Authentication frame from the AP: pass it to wpa_supplicant,
+*        which runs the SAE exchange (cfg80211 external authentication).
+*
+* @param[in] prSwRfb            Pointer to the SW_RFB_T structure.
+*/
+/*----------------------------------------------------------------------------*/
+VOID
+saaFsmRunEventRxSaeAuth (
+    IN P_ADAPTER_T prAdapter,
+    IN P_SW_RFB_T prSwRfb
+    )
+{
+    P_STA_RECORD_T prStaRec;
+
+    prStaRec = cnmGetStaRecByIndex(prAdapter, prSwRfb->ucStaRecIdx);
+    if (!prStaRec || !IS_AP_STA(prStaRec) ||
+        prStaRec->ucAuthAlgNum != AUTH_ALGORITHM_NUM_SAE ||
+        prStaRec->eAuthAssocState != SAA_STATE_WAIT_AUTH2)
+        return;
+
+    kalIndicateRxMgmtFrame(prAdapter->prGlueInfo, prSwRfb);
+}
+
+/*----------------------------------------------------------------------------*/
+/*!
+* @brief wpa_supplicant finished SAE with the AP we are joining: associate on
+*        success, give up the join otherwise.
+*
+* @param[in] u2Status           802.11 status code of the SAE exchange.
+*/
+/*----------------------------------------------------------------------------*/
+VOID
+saaFsmRunEventExternalAuthDone (
+    IN P_ADAPTER_T prAdapter,
+    IN PUINT_8 pucBssid,
+    IN UINT_16 u2Status
+    )
+{
+    P_STA_RECORD_T prStaRec;
+
+    prStaRec = cnmGetStaRecByAddress(prAdapter, NETWORK_TYPE_AIS_INDEX, pucBssid);
+    if (!prStaRec || prStaRec->ucAuthAlgNum != AUTH_ALGORITHM_NUM_SAE ||
+        prStaRec->eAuthAssocState != SAA_STATE_WAIT_AUTH2) {
+        DBGLOG(SAA, WARN, ("SAE result %d for "MACSTR" while not authenticating\n",
+                           u2Status, MAC2STR(pucBssid)));
+        return;
+    }
+
+    cnmTimerStopTimer(prAdapter, &prStaRec->rTxReqDoneOrRxRespTimer);
+    prStaRec->u2StatusCode = u2Status;
+    prStaRec->ucTxAuthAssocRetryCount = 0;
+
+    if (u2Status == STATUS_CODE_SUCCESSFUL) {
+        DBGLOG(SAA, INFO, ("SAE with "MACSTR" done\n", MAC2STR(pucBssid)));
+        cnmStaRecChangeState(prAdapter, prStaRec, STA_STATE_2);
+        saaFsmSteps(prAdapter, prStaRec, SAA_STATE_SEND_ASSOC1, (P_SW_RFB_T)NULL);
+    }
+    else {
+        DBGLOG(SAA, INFO, ("SAE with "MACSTR" failed, status %d\n",
+                           MAC2STR(pucBssid), u2Status));
+        saaFsmSteps(prAdapter, prStaRec, AA_STATE_IDLE, (P_SW_RFB_T)NULL);
+    }
+}
 
 
 /*----------------------------------------------------------------------------*/

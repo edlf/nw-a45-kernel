@@ -1931,6 +1931,12 @@ kalIndicateRxMgmtFrame (
     IN P_GLUE_INFO_T prGlueInfo,
     IN P_SW_RFB_T prSwRfb
     );
+
+INT_32
+kalExternalAuthRequest (
+    IN P_GLUE_INFO_T prGlueInfo,
+    IN PUINT_8 pucBssid
+    );
 #if CFG_SOFTAP_DFS_SUPPORT
 void kalIndicateRadarDetect(
     P_ADAPTER_T prAdapter,

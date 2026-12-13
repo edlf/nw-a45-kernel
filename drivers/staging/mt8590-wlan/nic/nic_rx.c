@@ -2383,7 +2383,7 @@ nicRxProcessMgmtPacket (
             LOG_FUNC("QM RX MGT: Drop Unprotected Mgmt frame!!!\n");
             #endif
             nicRxReturnRFB(prAdapter, prSwRfb);
-            RX_INC_CNT(prRxCtrl, RX_DROP_TOTAL_COUNT);
+            RX_INC_CNT(&prAdapter->rRxCtrl, RX_DROP_TOTAL_COUNT);
             return;
         }
         else

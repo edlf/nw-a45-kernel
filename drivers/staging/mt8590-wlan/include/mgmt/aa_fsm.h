@@ -99,6 +99,7 @@
 */
 /* Retry interval for retransmiting authentication-request MMPDU. */
 #define TX_AUTHENTICATION_RETRY_TIMEOUT_TU          100 // TU.
+#define SAA_SAE_TIMEOUT_MSEC                        3000 /* wpa_supplicant runs SAE */
 
 /* Retry interval for retransmiting association-request MMPDU. */
 #define TX_ASSOCIATION_RETRY_TIMEOUT_TU             100 // TU.
@@ -204,6 +205,19 @@ VOID
 saaFsmRunEventRxAuth (
     IN P_ADAPTER_T prAdapter,
     IN P_SW_RFB_T prSwRfb
+    );
+
+VOID
+saaFsmRunEventRxSaeAuth (
+    IN P_ADAPTER_T prAdapter,
+    IN P_SW_RFB_T prSwRfb
+    );
+
+VOID
+saaFsmRunEventExternalAuthDone (
+    IN P_ADAPTER_T prAdapter,
+    IN PUINT_8 pucBssid,
+    IN UINT_16 u2Status
     );
 
 WLAN_STATUS

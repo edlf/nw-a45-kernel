@@ -270,6 +270,7 @@
 
 #define AIS_JOIN_CH_GRANT_THRESHOLD         10
 #define AIS_JOIN_CH_REQUEST_INTERVAL        2000
+#define AIS_JOIN_CH_REQUEST_INTERVAL_SAE    4000 /* room for SAE */
 
 #define AIS_SCN_DONE_TIMEOUT_SEC            15 /* 15 for 2.4G + 5G */ //5
 

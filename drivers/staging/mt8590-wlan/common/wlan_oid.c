@@ -2537,7 +2537,8 @@ wlanoidSetAuthMode (
             break;
 
         case AUTH_MODE_WPA2_PSK:
-            u4AkmSuite = RSN_AKM_SUITE_PSK;
+            u4AkmSuite = prAdapter->rWifiVar.rConnSettings.fgSae ?
+                RSN_AKM_SUITE_SAE : RSN_AKM_SUITE_PSK;
             break;
 
         default:
@@ -2579,6 +2580,32 @@ wlanoidSetAuthMode (
     return WLAN_STATUS_SUCCESS;
 
 } /* wlanoidSetAuthMode */
+
+
+/*----------------------------------------------------------------------------*/
+/*!
+* \brief Hand wpa_supplicant's SAE verdict to the join in progress.
+*
+* \param[in] pvSetBuffer A PARAM_EXTERNAL_AUTH_T.
+*/
+/*----------------------------------------------------------------------------*/
+WLAN_STATUS
+wlanoidExternalAuthDone(
+    IN  P_ADAPTER_T       prAdapter,
+    IN  PVOID             pvSetBuffer,
+    IN  UINT_32           u4SetBufferLen,
+    OUT PUINT_32          pu4SetInfoLen
+    )
+{
+    P_PARAM_EXTERNAL_AUTH_T prParam = (P_PARAM_EXTERNAL_AUTH_T)pvSetBuffer;
+
+    *pu4SetInfoLen = sizeof(PARAM_EXTERNAL_AUTH_T);
+    if (u4SetBufferLen < sizeof(PARAM_EXTERNAL_AUTH_T))
+        return WLAN_STATUS_INVALID_LENGTH;
+
+    saaFsmRunEventExternalAuthDone(prAdapter, prParam->aucBssid, prParam->u2Status);
+    return WLAN_STATUS_SUCCESS;
+}
 
 
 #if 0

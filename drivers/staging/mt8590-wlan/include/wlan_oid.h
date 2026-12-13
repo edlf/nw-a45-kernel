@@ -1161,6 +1161,20 @@ wlanoidQueryAuthMode(
     OUT PUINT_32          pu4QueryInfoLen
     );
 
+/* wpa_supplicant's SAE verdict, for wlanoidExternalAuthDone() */
+typedef struct _PARAM_EXTERNAL_AUTH_T {
+    UINT_8      aucBssid[MAC_ADDR_LEN];
+    UINT_16     u2Status;
+} PARAM_EXTERNAL_AUTH_T, *P_PARAM_EXTERNAL_AUTH_T;
+
+WLAN_STATUS
+wlanoidExternalAuthDone(
+    IN  P_ADAPTER_T       prAdapter,
+    IN  PVOID             pvSetBuffer,
+    IN  UINT_32           u4SetBufferLen,
+    OUT PUINT_32          pu4SetInfoLen
+    );
+
 WLAN_STATUS
 wlanoidSetAuthMode(
     IN  P_ADAPTER_T       prAdapter,

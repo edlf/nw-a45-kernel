@@ -982,6 +982,23 @@ static int wlan_tdls_mgmt(struct wiphy *wiphy, struct net_device *dev,
 }
 #endif
 
+/* wpa_supplicant finished the SAE exchange it ran for us */
+static int wlan_external_auth(struct wiphy *wiphy, struct net_device *dev,
+			      struct cfg80211_external_auth_params *params)
+{
+	P_GLUE_INFO_T prGlueInfo = (P_GLUE_INFO_T)wiphy_priv(wiphy);
+	PARAM_EXTERNAL_AUTH_T rParam;
+	UINT_32 u4BufLen;
+
+	memcpy(rParam.aucBssid, params->bssid, MAC_ADDR_LEN);
+	rParam.u2Status = params->status;
+
+	if (kalIoctl(prGlueInfo, wlanoidExternalAuthDone, &rParam, sizeof(rParam),
+		     FALSE, FALSE, FALSE, FALSE, &u4BufLen) != WLAN_STATUS_SUCCESS)
+		return -EIO;
+	return 0;
+}
+
 static struct cfg80211_ops mtk_wlan_ops = {
     .change_virtual_intf    = wlan_change_iface,
     .add_key                = wlan_add_key,
@@ -1002,6 +1019,7 @@ static struct cfg80211_ops mtk_wlan_ops = {
     .del_pmksa              = mtk_cfg80211_del_pmksa,
     .flush_pmksa            = mtk_cfg80211_flush_pmksa,
     .assoc                  = mtk_cfg80211_assoc,
+    .external_auth          = wlan_external_auth,
 
     /* Action Frame TX/RX */
     .remain_on_channel          = wlan_remain_on_channel,
@@ -1030,7 +1048,8 @@ mtk_cfg80211_ais_default_mgmt_stypes[NUM_NL80211_IFTYPES] = {
     [NL80211_IFTYPE_STATION] = {
         .tx = 0xffff,
         .rx = BIT(IEEE80211_STYPE_ACTION >> 4) |
-        BIT(IEEE80211_STYPE_PROBE_REQ >> 4)
+        BIT(IEEE80211_STYPE_PROBE_REQ >> 4) |
+        BIT(IEEE80211_STYPE_AUTH >> 4)    /* SAE, for wpa_supplicant */
     },
     [NL80211_IFTYPE_AP] = {
         .tx = 0xffff,
@@ -2462,6 +2481,8 @@ wlanNetCreate(
     prWdev->wiphy->n_cipher_suites  = ARRAY_SIZE(mtk_cipher_suites);
     prWdev->wiphy->flags            = WIPHY_FLAG_SUPPORTS_FW_ROAM | WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL;
     prWdev->wiphy->regulatory_flags = REGULATORY_COUNTRY_IE_IGNORE;
+    /* WPA3-Personal: wpa_supplicant runs SAE through external auth */
+    prWdev->wiphy->features        |= NL80211_FEATURE_SAE;
 
 #if (CFG_SUPPORT_TDLS == 1)
 	TDLSEX_WIPHY_FLAGS_INIT(prWdev->wiphy->flags);

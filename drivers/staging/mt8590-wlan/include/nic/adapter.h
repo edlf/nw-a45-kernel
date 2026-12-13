@@ -695,6 +695,9 @@ typedef struct _CONNECTION_SETTINGS_T {
     ENUM_PARAM_AD_HOC_MODE_T        eAdHocMode;
 
     ENUM_PARAM_AUTH_MODE_T          eAuthMode;
+    /* WPA3-Personal: WPA2-PSK to the firmware, but the SAE AKM and an SAE
+     * authentication that wpa_supplicant runs (cfg80211 external auth) */
+    BOOLEAN                         fgSae;
 
     ENUM_PARAM_ENCRYPTION_STATUS_T  eEncStatus;
 

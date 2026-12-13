@@ -1391,11 +1391,16 @@ aisFsmStateInit_JOIN (
         prStaRec->fgIsReAssoc = FALSE;
 
         switch (prConnSettings->eAuthMode) {
-        case AUTH_MODE_OPEN:                /* Note: Omit break here. */
+        case AUTH_MODE_WPA2_PSK:
+            if (prConnSettings->fgSae) {
+                prAisFsmInfo->ucAvailableAuthTypes = (UINT_8)AUTH_TYPE_SAE;
+                break;
+            }
+            fallthrough;
+        case AUTH_MODE_OPEN:
         case AUTH_MODE_WPA:
         case AUTH_MODE_WPA_PSK:
         case AUTH_MODE_WPA2:
-        case AUTH_MODE_WPA2_PSK:
             prAisFsmInfo->ucAvailableAuthTypes = (UINT_8)AUTH_TYPE_OPEN_SYSTEM;
             break;
 
@@ -1471,6 +1476,16 @@ aisFsmStateInit_JOIN (
             ~(UINT_8)AUTH_TYPE_FAST_BSS_TRANSITION;
 
         prStaRec->ucAuthAlgNum = (UINT_8)AUTH_ALGORITHM_NUM_FAST_BSS_TRANSITION;
+    }
+    else if (prAisFsmInfo->ucAvailableAuthTypes &
+        (UINT_8)AUTH_TYPE_SAE) {
+
+        DBGLOG(AIS, INFO, ("JOIN INIT: Try to do Authentication with AuthType == SAE.\n"));
+
+        prAisFsmInfo->ucAvailableAuthTypes &=
+            ~(UINT_8)AUTH_TYPE_SAE;
+
+        prStaRec->ucAuthAlgNum = (UINT_8)AUTH_ALGORITHM_NUM_SAE;
     }
     else {
         ASSERT(0);
@@ -2477,7 +2492,9 @@ aisFsmSteps (
             prMsgChReq->ucNetTypeIndex      = NETWORK_TYPE_AIS_INDEX;
             prMsgChReq->ucTokenID           = ++prAisFsmInfo->ucSeqNumOfChReq;
             prMsgChReq->eReqType            = CH_REQ_TYPE_JOIN;
-            prMsgChReq->u4MaxInterval       = AIS_JOIN_CH_REQUEST_INTERVAL;
+            prMsgChReq->u4MaxInterval       =
+                prAdapter->rWifiVar.rConnSettings.fgSae ?
+                AIS_JOIN_CH_REQUEST_INTERVAL_SAE : AIS_JOIN_CH_REQUEST_INTERVAL;
             prMsgChReq->ucPrimaryChannel    = prAisFsmInfo->prTargetBssDesc->ucChannelNum;
             prMsgChReq->eRfSco              = prAisFsmInfo->prTargetBssDesc->eSco;
             prMsgChReq->eRfBand             = prAisFsmInfo->prTargetBssDesc->eBand;
