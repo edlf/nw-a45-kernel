@@ -80,14 +80,6 @@
 		clock-output-names = "clk26m";
 	};
 
-	/* MSDC50 source as the vendor kernel sets it (MSDC50_CLKSRC_200MHZ) */
-	msdc3_src: msdc3-src {
-		compatible = "fixed-clock";
-		#clock-cells = <0>;
-		clock-frequency = <200000000>;
-		clock-output-names = "msdc3_src";
-	};
-
 	/* UNIVPLL / 48 for the USB PHY; U-Boot enables UNIVPLL */
 	usb_phy48m: oscillator-48m {
 		compatible = "fixed-clock";
@@ -481,11 +473,22 @@
 		 * MSDC3: the eMMC 5.0 host. Not present on the MT2701; the
 		 * MT2701 MSDC programming model works with it (U-Boot uses it).
 		 */
+		mmc1: mmc@11240000 {
+			compatible = "mediatek,mt2701-mmc";
+			reg = <0x11240000 0x1000>;
+			interrupts = <GIC_SPI 40 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&pericfg CLK_PERI_MSDC30_1>,
+				 <&topckgen CLK_TOP_MSDC30_1_SEL>;
+			clock-names = "source", "hclk";
+			status = "disabled";
+		};
+
 		mmc3: mmc@112c0000 {
 			compatible = "mediatek,mt2701-mmc";
 			reg = <0x112c0000 0x1000>;
 			interrupts = <GIC_SPI 131 IRQ_TYPE_LEVEL_LOW>;
-			clocks = <&msdc3_src>, <&msdc3_src>;
+			clocks = <&pericfg CLK_PERI_MSDC30_3>,
+				 <&pericfg CLK_PERI_MSDC50_3>;
 			clock-names = "source", "hclk";
 			status = "disabled";
 		};
