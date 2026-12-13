@@ -1,6 +1,11 @@
 /*
+ * Copyright 2016 Sony Corporation
+ * File changed on 2016-01-20
+ */
+/*
  *  Initialization routines
  *  Copyright (c) by Jaroslav Kysela <perex@perex.cz>
+ *  Copyright (C) 2017 Mediatek Inc.
  *
  *
  *   This program is free software; you can redistribute it and/or modify

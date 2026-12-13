@@ -1,7 +1,11 @@
 /*
+ * Copyright 2016,2017 Sony Corporation
+ */
+/*
  * epautoconf.c -- endpoint autoconfiguration for usb gadget drivers
  *
  * Copyright (C) 2004 David Brownell
+ * Copyright (C) 2017 Mediatek Inc.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -144,6 +148,15 @@ ep_matches (
 		/* FALLTHROUGH */
 
 	case USB_ENDPOINT_XFER_ISOC:
+		printk("[usb-dev] %s name [%s], tmp 0x%x max 0x%x @Line %d\n", __FUNCTION__, ep->name, max,  ep->maxpacket, __LINE__);
+		if((0 == strcmp(ep->name, "ep1out")) && (max >= 1023))
+		{
+			ep->maxpacket = 1024;
+		}else if(0 == strcmp(ep->name, "ep1in"))
+		{
+			ep->maxpacket = 512;
+		}
+		
 		/* ISO:  limit 1023 bytes full speed, 1024 high/super speed */
 		if (ep->maxpacket < max)
 			return 0;

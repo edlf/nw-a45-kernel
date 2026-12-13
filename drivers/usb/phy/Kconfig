@@ -16,6 +16,14 @@ menuconfig USB_PHY
 	  If you're not sure if this applies to you, it probably doesn't;
 	  say N here.
 
+config USB_OTG_WAKELOCK
+	bool "Hold a wakelock when USB connected"
+	depends on WAKELOCK
+	select USB_OTG_UTILS
+	help
+	  Select this to automatically hold a wakelock when USB is
+	  connected, preventing suspend.
+
 if USB_PHY
 
 #
@@ -209,5 +217,19 @@ config USB_ULPI_VIEWPORT
 	help
 	  Provides read/write operations to the ULPI phy register set for
 	  controllers with a viewport register (e.g. Chipidea/ARC controllers).
+
+config SONY_FUSB301A
+	depends on SYSFS
+	bool "SONY FUSB301A USB type-C detecor driver"
+	default n
+	help
+	  Say Y here to add SONY USB-C detector driver.
+
+config SONY_FUSB303D
+	depends on SYSFS
+	bool "SONY FUSB303D USB type-C detecor driver"
+	default n
+	help
+	  Say Y here to add SONY USB-C detector driver.
 
 endif # USB_PHY

@@ -132,3 +132,26 @@ config AC97_BUS
 	  sound subsystem and other function drivers completely unrelated to
 	  sound although they're sharing the AC97 bus. Concerned drivers
 	  should "select" this.
+
+config SND_ENABLE_ICX_DMA_DRIVE_MODE
+	bool "Icx dma drive mode"
+	default n
+
+config SND_ICX_DMA_DRIVE_DEVICE
+	int "Icx dma drive device"
+	depends on SND_ENABLE_ICX_DMA_DRIVE_MODE
+	default 0
+	help
+	  Specify which PCM device drives DMA drive mode
+
+config SND_ICX_TRIGGER_IGNORE_TIME_US
+	int "Icx trigger ignore time"
+	depends on SND_ENABLE_ICX_DMA_DRIVE_MODE
+	default -1
+	help
+	  If aloop driver received trigger event from DAC driver
+	  within TRIGGER_IGNORE_TIME, the event would be ignored.
+
+	  If you know the preferred value, please define TRIGGER_IGNORE_TIME in usec.
+	  If you don't define, the driver will calculate TRIGGER_IGNORE_TIME runtime.
+

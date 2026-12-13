@@ -1,4 +1,10 @@
 /*
+* Copyright (C) 2015 MediaTek Inc.
+* Modification based on code covered by the below mentioned copyright
+* and/or permission notice(s).
+*/
+
+/*
  *		INETPEER - A storage for permanent information about peers
  *
  *  This source is covered by the GNU GPL, the same as all kernel sources.

@@ -105,6 +105,12 @@ void led_trigger_set(struct led_classdev *led_cdev, struct led_trigger *trig)
 	char *event = NULL;
 	char *envp[2];
 	const char *name;
+#ifdef CONFIG_LEDS_TRIGGER_NOTIFY_ONCE
+	char oldname[TRIG_NAME_MAX] = "none";
+
+	if (led_cdev->trigger)
+		strncpy(oldname, led_cdev->trigger->name, TRIG_NAME_MAX);
+#endif
 
 	name = trig ? trig->name : "none";
 	event = kasprintf(GFP_KERNEL, "TRIGGER=%s", name);
@@ -131,7 +137,11 @@ void led_trigger_set(struct led_classdev *led_cdev, struct led_trigger *trig)
 			trig->activate(led_cdev);
 	}
 
+#ifdef CONFIG_LEDS_TRIGGER_NOTIFY_ONCE
+	if (event && strncmp(oldname, name, TRIG_NAME_MAX)) {
+#else
 	if (event) {
+#endif
 		envp[0] = event;
 		envp[1] = NULL;
 		kobject_uevent_env(&led_cdev->dev->kobj, KOBJ_CHANGE, envp);

@@ -5,6 +5,15 @@
 menu "Near Field Communication (NFC) devices"
 	depends on NFC
 
+config FELICA_RCS730
+        tristate "Use Felica RCS730"
+        default n
+        help
+          This driver provides support for Felica CXD224X devices.
+
+          Say Y here to compile support for CXD224X devices into the
+          kernel or say M to compile it as module (CXD224X).
+
 config NFC_PN533
 	tristate "NXP PN533 USB driver"
 	depends on USB
@@ -38,5 +47,6 @@ config NFC_MEI_PHY
 
 source "drivers/nfc/pn544/Kconfig"
 source "drivers/nfc/microread/Kconfig"
-
+source "drivers/nfc/cxd224x/Kconfig"
+source "drivers/nfc/cxd22xx/Kconfig"
 endmenu

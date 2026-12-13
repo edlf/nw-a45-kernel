@@ -1,4 +1,10 @@
 /*
+* Copyright (C) 2015 MediaTek Inc.
+* Modification based on code covered by the below mentioned copyright
+* and/or permission notice(s).
+*/
+
+/*
  * net/sched/sch_cbq.c	Class-Based Queueing discipline.
  *
  *		This program is free software; you can redistribute it and/or

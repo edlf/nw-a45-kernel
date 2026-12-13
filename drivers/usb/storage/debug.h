@@ -1,5 +1,12 @@
+/*
+ * Copyright 2016 Sony Corporation
+ * File changed on 2016-01-20
+ */
 /* Driver for USB Mass Storage compliant devices
  * Debugging Functions Header File
+ *
+ * Copyright 2015 Sony Corporation.
+ * Author: Sony Corporation.
  *
  * Current development and maintenance by:
  *   (c) 1999-2002 Matthew Dharm (mdharm-usb@one-eyed-alien.net)
@@ -39,12 +46,29 @@
  * 675 Mass Ave, Cambridge, MA 02139, USA.
  */
 
+/*
+ * ChangeLog:
+ *   2015 changed by Sony Corporation
+ *     Implement ICX platform features.
+ */
+
 #ifndef _DEBUG_H_
 #define _DEBUG_H_
 
 #include <linux/kernel.h>
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+#include <linux/types.h>
+#include <linux/moduleparam.h>
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
 
 #define USB_STORAGE "usb-storage: "
+
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+#define	USB_STOR_DEBUG_FLAG_PRINTK	(0x00000001)
+
+extern uint usb_stor_debug_printk;
+extern  int usb_stor_debug_printlv;
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
 
 #ifdef CONFIG_USB_STORAGE_DEBUG
 void usb_stor_show_command(const struct us_data *us, struct scsi_cmnd *srb);
@@ -53,8 +77,27 @@ void usb_stor_show_sense(const struct us_data *us, unsigned char key,
 __printf(2, 3) int usb_stor_dbg(const struct us_data *us,
 				const char *fmt, ...);
 
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+#define US_DEBUGPX(fmt, ...)	\
+	do { \
+		if (usb_stor_debug_printk & USB_STOR_DEBUG_FLAG_PRINTK) { \
+			printk(fmt, ##__VA_ARGS__); \
+		} \
+	} while (0)
+
+#define US_DEBUG(x)	\
+	do { \
+		if (usb_stor_debug_printk & USB_STOR_DEBUG_FLAG_PRINTK) { \
+			x; \
+		} \
+	} while (0)
+
+#else /* (defined(CONFIG_ARCH_MT8590_ICX)) */
 #define US_DEBUGPX(fmt, ...)	printk(fmt, ##__VA_ARGS__)
 #define US_DEBUG(x)		x
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
+
+
 #else
 __printf(2, 3)
 static inline int _usb_stor_dbg(const struct us_data *us,

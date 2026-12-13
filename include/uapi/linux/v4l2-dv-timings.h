@@ -30,7 +30,7 @@
 	{ .bt = { _width , ## args } }
 #else
 #define V4L2_INIT_BT_TIMINGS(_width, args...) \
-	.bt = { _width , ## args }
+	{ .bt = { _width , ## args } }
 #endif
 
 /* CEA-861-E timings (i.e. standard HDTV timings) */

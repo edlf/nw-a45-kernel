@@ -1,0 +1,11 @@
+#
+# SoC audio configuration for SONY audio boards
+#
+
+config SND_SOC_ICX_AULOS
+	bool "SoC audio support for ICX aulos audio board"
+	depends on SND_SOC_MT8590
+	select SND_SOC_AK4497_DUAL
+	help
+          Say Y if you want to add support for SoC audio on ICX Aulos Audio Board.
+

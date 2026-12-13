@@ -614,9 +614,9 @@ static void v4l_print_decoder_cmd(const void *arg, bool write_only)
 
 	if (p->cmd == V4L2_DEC_CMD_START)
 		pr_info("speed=%d, format=%u\n",
-				p->start.speed, p->start.format);
+				p->params.start.speed, p->params.start.format);
 	else if (p->cmd == V4L2_DEC_CMD_STOP)
-		pr_info("pts=%llu\n", p->stop.pts);
+		pr_info("pts=%llu\n", p->params.stop.pts);
 }
 
 static void v4l_print_dbg_chip_ident(const void *arg, bool write_only)

@@ -1,10 +1,21 @@
 /*
+ * Copyright 2016 Sony Corporation
+ * File changed on 2016-01-20
+ */
+/*
  * This header file contains public constants and structures used by
  * the scsi code for linux.
  *
  * For documentation on the OPCODES, MESSAGES, and SENSE values,
  * please consult the SCSI standard.
  */
+
+/*
+ * ChangeLog:
+ *   2015 changed by Sony Corporation
+ *     Implement ICX platform features.
+ */
+
 #ifndef _SCSI_SCSI_H
 #define _SCSI_SCSI_H
 
@@ -567,6 +578,38 @@ static inline int scsi_is_wlun(unsigned int lun)
 
 /* Used to obtain the PCI location of a device */
 #define SCSI_IOCTL_GET_PCI		0x5387
+
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+/*! @note update headers in vendor/sony/msc-host */
+#define SCSI_IOCTL_GET_MEDIA_NOTIFY	0x5388
+
+#define	SCSI_IOCTL_GET_MEDIA_NOTIFY_OP_PEEK		(0)
+#define	SCSI_IOCTL_GET_MEDIA_NOTIFY_OP_TEST_AND_CLEAR	(1)
+
+#define	SCSI_IOCTL_GET_MEDIA_NOTIFY_CHANGED_NO		(0)
+#define	SCSI_IOCTL_GET_MEDIA_NOTIFY_CHANGED_YES		(1)
+
+#define	SCSI_IOCTL_GET_MEDIA_NOTIFY_REMOVABLE_NO	(0)
+#define	SCSI_IOCTL_GET_MEDIA_NOTIFY_REMOVABLE_YES	(1)
+
+#define	SCSI_IOCTL_GET_MEDIA_NOTIFY_PRESENT_REMOVED	(0)
+#define	SCSI_IOCTL_GET_MEDIA_NOTIFY_PRESENT_INSERTED	(1)
+#define	SCSI_IOCTL_GET_MEDIA_NOTIFY_PRESENT_UNKNOWN	(2)
+
+#define	SCSI_MEDIA_NOTIFY_PRESENT_REMOVED	(SCSI_IOCTL_GET_MEDIA_NOTIFY_PRESENT_REMOVED)
+#define	SCSI_MEDIA_NOTIFY_PRESENT_INSERTED	(SCSI_IOCTL_GET_MEDIA_NOTIFY_PRESENT_INSERTED)
+#define	SCSI_MEDIA_NOTIFY_PRESENT_UNKNOWN	(SCSI_IOCTL_GET_MEDIA_NOTIFY_PRESENT_UNKNOWN)
+#define	SCSI_MEDIA_NOTIFY_PRESENT_ALL		(3) /* This is not return value. */
+
+struct scsi_ioctl_get_media_notify {
+	unsigned	length;		/*!< I: sizeof this structure. */
+	unsigned	op;		/*!< I: ioctl op code _PEEK or _TEST_AND_CLEAR */
+	unsigned	changed;	/*!< O: 0: Not changed, 1: changed. */
+	unsigned	removable;	/*!< 0: Fixed media, 1: removable media. */
+	unsigned	present_prev;	/*!< O: Previous media state. {_UNKONWN, _NOT_PRESENT, _PRESENT} */
+	unsigned	present;	/*!< O: Current media state. {(_UNKNOWN), _NOT_PRESENT, _PRESENT} */
+};
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
 
 /* Pull a u32 out of a SCSI message (using BE SCSI conventions) */
 static inline __u32 scsi_to_u32(__u8 *ptr)

@@ -1,9 +1,13 @@
 /*
+ * Copyright 2016,2017,2018 Sony Corporation
+ */
+/*
  *  linux/drivers/mmc/core/mmc.c
  *
  *  Copyright (C) 2003-2004 Russell King, All Rights Reserved.
  *  Copyright (C) 2005-2007 Pierre Ossman, All Rights Reserved.
  *  MMCv4 support Copyright (C) 2006 Philip Langdale, All Rights Reserved.
+ *  Copyright (C) 2017 MediaTek Inc, All Rights Reserved.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License version 2 as
@@ -22,6 +26,16 @@
 #include "bus.h"
 #include "mmc_ops.h"
 #include "sd_ops.h"
+
+#ifdef CONFIG_AMAZON_METRICS_LOG
+#include <linux/metricslog.h>
+#define LMK_METRIC_TAG "kernel"
+#define METRICS_samsung_data_LEN 128
+#endif /* CONFIG_AMAZON_METRICS_LOG */
+
+#ifdef CONFIG_ICX_USE_BID
+#include <mach/icx_pm_helper.h>
+#endif
 
 static const unsigned int tran_exp[] = {
 	10000,		100000,		1000000,	10000000,
@@ -55,6 +69,15 @@ static const unsigned int tacc_mant[] = {
 			__res |= resp[__off-1] << ((32 - __shft) % 32);	\
 		__res & __mask;						\
 	})
+
+#ifdef CONFIG_MMC_MULTIPLE_CARDS_CMD_SWITCH
+#include <mach/mt_gpio.h>
+extern unsigned int mmc_boot_serial;
+#endif
+
+#ifdef CONFIG_EMMC_50_FEATURE
+extern void msdc_restrict_cap_hs200(struct mmc_host *mmc);
+#endif
 
 /*
  * Given the decoded CSD structure, decode the raw CID to our CID structure.
@@ -257,11 +280,17 @@ static void mmc_select_card_type(struct mmc_card *card)
 		hs_max_dtr = MMC_HIGH_DDR_MAX_DTR;
 
 	if ((caps2 & MMC_CAP2_HS200_1_8V_SDR &&
-			card_type & EXT_CSD_CARD_TYPE_SDR_1_8V) ||
+			card_type & EXT_CSD_CARD_TYPE_HS200_1_8V) ||
 	    (caps2 & MMC_CAP2_HS200_1_2V_SDR &&
-			card_type & EXT_CSD_CARD_TYPE_SDR_1_2V))
+			card_type & EXT_CSD_CARD_TYPE_HS200_1_2V))
 		hs_max_dtr = MMC_HS200_MAX_DTR;
-
+#ifdef CONFIG_EMMC_50_FEATURE
+	if ((caps2 & MMC_CAP2_HS400_1_8V_DDR &&
+			card_type & EXT_CSD_CARD_TYPE_HS400_1_8V) ||
+	    (caps2 & MMC_CAP2_HS400_1_2V_DDR &&
+			card_type & EXT_CSD_CARD_TYPE_HS400_1_2V))
+		hs_max_dtr = MMC_HS400_MAX_DTR;
+#endif
 	card->ext_csd.hs_max_dtr = hs_max_dtr;
 	card->ext_csd.card_type = card_type;
 }
@@ -269,6 +298,7 @@ static void mmc_select_card_type(struct mmc_card *card)
 /*
  * Decode extended CSD.
  */
+#define VENDOR_SAMSUNG  (0x15)
 static int mmc_read_ext_csd(struct mmc_card *card, u8 *ext_csd)
 {
 	int err = 0, idx;
@@ -292,13 +322,12 @@ static int mmc_read_ext_csd(struct mmc_card *card, u8 *ext_csd)
 		}
 	}
 
+	/*
+	 * The EXT_CSD format is meant to be forward compatible. As long
+	 * as CSD_STRUCTURE does not change, all values for EXT_CSD_REV
+	 * are authorized, see JEDEC JESD84-B50 section B.8.
+	 */
 	card->ext_csd.rev = ext_csd[EXT_CSD_REV];
-	if (card->ext_csd.rev > 6) {
-		pr_err("%s: unrecognised EXT_CSD revision %d\n",
-			mmc_hostname(card->host), card->ext_csd.rev);
-		err = -EINVAL;
-		goto out;
-	}
 
 	card->ext_csd.raw_sectors[0] = ext_csd[EXT_CSD_SEC_CNT + 0];
 	card->ext_csd.raw_sectors[1] = ext_csd[EXT_CSD_SEC_CNT + 1];
@@ -511,6 +540,14 @@ static int mmc_read_ext_csd(struct mmc_card *card, u8 *ext_csd)
 	else
 		card->erased_byte = 0x0;
 
+	/* for samsung emmc4.41 plus spec */
+	if ((card->cid.manfid == VENDOR_SAMSUNG) &&
+		(card->ext_csd.rev == 5) &&
+		(1 == (0x1 & ext_csd[EXT_CSD_SAMSUNG_FEATURE]))) {
+			pr_debug("set to support discard\n");
+			card->ext_csd.feature_support |= MMC_DISCARD_FEATURE;
+	}
+
 	/* eMMC v4.5 or later */
 	if (card->ext_csd.rev >= 6) {
 		card->ext_csd.feature_support |= MMC_DISCARD_FEATURE;
@@ -616,6 +653,21 @@ out:
 	return err;
 }
 
+#ifdef CONFIG_MMC_SAMSUNG_SMART
+static ssize_t mmc_samsung_smart(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct mmc_card *card = mmc_dev_to_card(dev);
+
+	if (card->quirks & MMC_QUIRK_SAMSUNG_SMART)
+		return mmc_samsung_smart_handle(card, buf);
+
+	/* There is no information available for this card. */
+	return 0;
+}
+static DEVICE_ATTR(samsung_smart, S_IRUGO, mmc_samsung_smart, NULL);
+#endif /* CONFIG_MMC_SAMSUNG_SMART */
+
 MMC_DEV_ATTR(cid, "%08x%08x%08x%08x\n", card->raw_cid[0], card->raw_cid[1],
 	card->raw_cid[2], card->raw_cid[3]);
 MMC_DEV_ATTR(csd, "%08x%08x%08x%08x\n", card->raw_csd[0], card->raw_csd[1],
@@ -653,6 +705,9 @@ static struct attribute *mmc_std_attrs[] = {
 	&dev_attr_enhanced_area_size.attr,
 	&dev_attr_raw_rpmb_size_mult.attr,
 	&dev_attr_rel_sectors.attr,
+#ifdef CONFIG_MMC_SAMSUNG_SMART
+	&dev_attr_samsung_smart.attr,
+#endif /* CONFIG_MMC_SAMSUNG_SMART */
 	NULL,
 };
 
@@ -753,6 +808,66 @@ static int mmc_select_powerclass(struct mmc_card *card,
 
 	return err;
 }
+#ifdef CONFIG_EMMC_50_FEATURE
+#define MANFID_HYNIX	(0x90)
+/*
+ * Selects the desired buswidth and switch to the HS400 mode
+ * if bus width set without error
+ */
+static int mmc_select_hs400(struct mmc_card *card)
+{
+	int err = -EINVAL;
+	struct mmc_host *host;
+	int drv_str = EXT_CSD_DRV_STR_120;
+
+	BUG_ON(!card);
+
+	host = card->host;
+
+#ifdef CONFIG_ICX_USE_BID
+	if (icx_pm_helper_bid3 == ICX_BID3_BB)
+		drv_str = EXT_CSD_DRV_STR_150;
+#endif
+
+	if (card->ext_csd.card_type & EXT_CSD_CARD_TYPE_HS400_1_2V &&
+			host->caps2 & MMC_CAP2_HS400_1_2V_DDR)
+		err = __mmc_set_signal_voltage(host, MMC_SIGNAL_VOLTAGE_120);
+
+	if (err && card->ext_csd.card_type & EXT_CSD_CARD_TYPE_HS400_1_8V &&
+			host->caps2 & MMC_CAP2_HS400_1_8V_DDR)
+		err = __mmc_set_signal_voltage(host, MMC_SIGNAL_VOLTAGE_180);
+
+	/* If fails try again during next card power cycle */
+	if (err)
+		goto err;
+
+	/* switch to High speed mode  */
+	err = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL,
+				 EXT_CSD_HS_TIMING, 1, 0);
+
+	if(err)
+		goto err;
+
+	/* switch to DDR50 mode */
+	err = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL,
+				 EXT_CSD_BUS_WIDTH,
+                 EXT_CSD_DDR_BUS_WIDTH_8,
+				 card->ext_csd.generic_cmd6_time);
+	if (err)
+		goto err;
+
+	mmc_set_bus_width(card->host, MMC_BUS_WIDTH_8);
+
+	
+	/* switch to HS400 mode if bus width set successfully */
+	err = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL, EXT_CSD_HS_TIMING,
+		EXT_CSD_TIMING_HS400 | (drv_str << EXT_CSD_DRV_STR_SHIFT), 0);
+	pr_info("%s: card_drv=%d\n", mmc_hostname(host), drv_str);
+err:
+	pr_debug("[%s]: switch to HS400 speed mode, err=%d\n", __func__, err);
+	return err;
+}
+#endif
 
 /*
  * Selects the desired buswidth and switch to the HS200 mode
@@ -775,18 +890,28 @@ static int mmc_select_hs200(struct mmc_card *card)
 
 	host = card->host;
 
-	if (card->ext_csd.card_type & EXT_CSD_CARD_TYPE_SDR_1_2V &&
+	if (card->ext_csd.card_type & EXT_CSD_CARD_TYPE_HS200_1_2V &&
 			host->caps2 & MMC_CAP2_HS200_1_2V_SDR)
 		err = __mmc_set_signal_voltage(host, MMC_SIGNAL_VOLTAGE_120);
 
-	if (err && card->ext_csd.card_type & EXT_CSD_CARD_TYPE_SDR_1_8V &&
+	if (err && card->ext_csd.card_type & EXT_CSD_CARD_TYPE_HS200_1_8V &&
 			host->caps2 & MMC_CAP2_HS200_1_8V_SDR)
 		err = __mmc_set_signal_voltage(host, MMC_SIGNAL_VOLTAGE_180);
 
 	/* If fails try again during next card power cycle */
 	if (err)
 		goto err;
+#ifdef CONFIG_EMMC_50_FEATURE
+	/* switch to High speed mode  */
+	if (card->ext_csd.card_type & EXT_CSD_CARD_TYPE_HS400_1_2V ||
+		card->ext_csd.card_type & EXT_CSD_CARD_TYPE_HS400_1_8V){
+			err = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL,
+						 EXT_CSD_HS_TIMING, 1, 0);
 
+			if (err)
+				goto err;
+    }
+#endif
 	idx = (host->caps & MMC_CAP_8_BIT_DATA) ? 1 : 0;
 
 	/*
@@ -826,8 +951,181 @@ static int mmc_select_hs200(struct mmc_card *card)
 		err = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL,
 				 EXT_CSD_HS_TIMING, 2, 0);
 err:
+	pr_info("[%s]: switch to HS200 speed mode, err=%d\n", __func__, err);
 	return err;
 }
+
+#ifdef CONFIG_AMAZON_METRICS_LOG
+static int emmcmetrics_read(struct mmc_host *host)
+{
+	int ret = 0;
+#ifdef CONFIG_MMC_SAMSUNG_SMART
+	int err = -1;
+	char logcatsamsung_data[METRICS_samsung_data_LEN];
+	u32 *samsung_report;
+	unsigned int *samsung_data;
+	struct mmc_card *card;
+	unsigned int minReservedBlocks;
+	unsigned int minReservedBlocksQuantified;
+	unsigned int maxEraseCountMLC;
+	unsigned int maxEraseCountMLCQuantified;
+	unsigned int avgEraseCountMLC;
+	unsigned int avgEraseCountMLCQuantified;
+	unsigned int maxEraseCountSLC;
+	unsigned int maxEraseCountSLCQuantified;
+	unsigned int avgEraseCountSLC;
+	unsigned int avgEraseCountSLCQuantified;
+
+	card = host->card;
+
+	pr_info("Trying to read Samsung eMMC stats\n");
+
+	samsung_report = kmalloc(512, GFP_KERNEL);
+	if (!samsung_report) {
+		pr_err("Failed to alloc memory for Smart Report\n");
+		ret = -ENOMEM;
+		goto fail;
+	}
+
+	if (card->quirks & MMC_QUIRK_SAMSUNG_SMART)
+		err = mmc_samsung_report(card, (u8 *)samsung_report);
+
+	if (!err) {
+		int i;
+
+		samsung_data = (unsigned int *)samsung_report;
+		pr_info("Samsung data [20 dwords]:");
+		for (i = 0; i < 10; ++i)
+			pr_info(" %08X", samsung_data[i]);
+		pr_info("\n");
+		for (i = 10; i < 20; ++i)
+			pr_info(" %08X", samsung_data[i]);
+		pr_info("\n");
+		for (i = 20; i < 30; ++i)
+			pr_info(" %08X", samsung_data[i]);
+		pr_info("\n");
+		for (i = 30; i < 36; ++i)
+			pr_info(" %08X", samsung_data[i]);
+		pr_info("\n");
+
+	} else {
+		pr_info("...Read Samsung eMMC stats failed...");
+		ret = -1;
+		goto fail_read;
+	}
+
+	minReservedBlocks = samsung_data[7];          /*bank0*/
+	if (minReservedBlocks > samsung_data[10] && samsung_data[10] > 0)
+		minReservedBlocks = samsung_data[10]; /*bank1*/
+	if (minReservedBlocks > samsung_data[13] && samsung_data[13] > 0)
+		minReservedBlocks = samsung_data[13]; /*bank2*/
+	if (minReservedBlocks > samsung_data[16] && samsung_data[16] > 0)
+		minReservedBlocks = samsung_data[16]; /*bank3*/
+
+	minReservedBlocksQuantified =     /*6 bands with 2^n gap*/
+	(minReservedBlocks >= 32) ? 5 :
+	(minReservedBlocks >= 16) ? 4 :
+	(minReservedBlocks >=  8) ? 3 :
+	(minReservedBlocks >=  4) ? 2 :
+	(minReservedBlocks >=  2) ? 1 : 0;
+
+	/*report minReservedBlocksQuantified as metrics*/
+	snprintf(logcatsamsung_data, METRICS_samsung_data_LEN,
+		"emmc:info:minReservedBlocksQuantified_%d=1;CT;1:NR",
+		minReservedBlocksQuantified);
+	log_to_metrics(ANDROID_LOG_INFO, LMK_METRIC_TAG, logcatsamsung_data);
+
+	card->minReservedBlocks = minReservedBlocks;
+
+	maxEraseCountMLC = samsung_data[33];
+	maxEraseCountMLCQuantified =     /*6 bands in linear gap*/
+	(maxEraseCountMLC >= 3000) ? 5 :
+	(maxEraseCountMLC >= 2500) ? 4 :
+	(maxEraseCountMLC >= 2000) ? 3 :
+	(maxEraseCountMLC >= 1500) ? 2 :
+	(maxEraseCountMLC >= 100) ? 1 : 0;
+
+	/*report maxEraseCountMLCQuantified as metrics*/
+	snprintf(logcatsamsung_data, METRICS_samsung_data_LEN,
+		"emmc:info:maxEraseCountMLCQuantified_%d=1;CT;1:NR",
+		maxEraseCountMLCQuantified);
+	log_to_metrics(ANDROID_LOG_INFO, LMK_METRIC_TAG, logcatsamsung_data);
+
+	card->maxEraseCountMLC = maxEraseCountMLC;
+
+	avgEraseCountMLC = samsung_data[35];
+	avgEraseCountMLCQuantified =    /*6 bands in linear gap*/
+	(avgEraseCountMLC >= 1500) ? 5 :
+	(avgEraseCountMLC >= 1250) ? 4 :
+	(avgEraseCountMLC >= 1000) ? 3 :
+	(avgEraseCountMLC >= 750) ? 2 :
+	(avgEraseCountMLC >= 50) ? 1 : 0;
+
+	/*report avgEraseCountMLCQuantified as metrics*/
+	snprintf(logcatsamsung_data, METRICS_samsung_data_LEN,
+		"emmc:info:avgEraseCountMLCQuantified_%d=1;CT;1:NR",
+		avgEraseCountMLCQuantified);
+	log_to_metrics(ANDROID_LOG_INFO, LMK_METRIC_TAG, logcatsamsung_data);
+
+	card->avgEraseCountMLC = avgEraseCountMLC;
+
+	maxEraseCountSLC = samsung_data[30];
+	maxEraseCountSLCQuantified =     /*6 bands in linear gap*/
+	(maxEraseCountSLC >= 2100) ? 5 :
+	(maxEraseCountSLC >= 1750) ? 4 :
+	(maxEraseCountSLC >= 1400) ? 3 :
+	(maxEraseCountSLC >= 1050) ? 2 :
+	(maxEraseCountSLC >= 70) ? 1 : 0;
+
+	/*report maxEraseCountSLCQuantified as metrics*/
+	snprintf(logcatsamsung_data, METRICS_samsung_data_LEN,
+		"emmc:info:maxEraseCountSLCQuantified_%d=1;CT;1:NR",
+		maxEraseCountSLCQuantified);
+	log_to_metrics(ANDROID_LOG_INFO, LMK_METRIC_TAG, logcatsamsung_data);
+
+	card->maxEraseCountSLC = maxEraseCountSLC;
+
+	avgEraseCountSLC = samsung_data[32];
+	avgEraseCountSLCQuantified =     /*6 bands in linear gap*/
+	(avgEraseCountSLC >= 1050) ? 5 :
+	(avgEraseCountSLC >= 875) ? 4 :
+	(avgEraseCountSLC >= 700) ? 3 :
+	(avgEraseCountSLC >= 525) ? 2 :
+	(avgEraseCountSLC >= 35) ? 1 : 0;
+
+	/*report avgEraseCountSLCQuantified as metrics*/
+	snprintf(logcatsamsung_data, METRICS_samsung_data_LEN,
+		"emmc:info:avgEraseCountSLCQuantified_%d=1;CT;1:NR",
+		avgEraseCountSLCQuantified);
+	log_to_metrics(ANDROID_LOG_INFO, LMK_METRIC_TAG, logcatsamsung_data);
+
+	card->avgEraseCountSLC = avgEraseCountSLC;
+
+fail_read:
+	kfree(samsung_report);
+
+fail:
+#endif /* CONFIG_MMC_SAMSUNG_SMART */
+	return ret;
+}
+
+/*
+ * Internal work. Work to output metrics at some later point.
+ */
+void mmc_host_metrics_work(struct work_struct *work)
+{
+	struct mmc_host *host = container_of(work, struct mmc_host,
+						metrics_delay_work.work);
+	emmcmetrics_read(host);
+}
+
+static void metrics_delaywork_queue(struct mmc_host *host)
+{
+	/* delay 5 seconds to output metrics */
+	queue_delayed_work(system_nrt_wq, &host->metrics_delay_work,
+				msecs_to_jiffies(5000));
+}
+#endif /* CONFIG_AMAZON_METRICS_LOG */
 
 /*
  * Handle the detection and initialisation of a card.
@@ -844,9 +1142,39 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 	unsigned int max_dtr;
 	u32 rocr;
 	u8 *ext_csd = NULL;
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	struct mmc_card *cards[2];
+	struct mmc_card *oldcards[2];
+	int i;
+#endif
 
 	BUG_ON(!host);
 	WARN_ON(!host->claimed);
+
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	/* initialize select state */
+	host->select = 0xffffffff;
+	cards[0] = NULL;
+	cards[1] = NULL;
+	if (oldcard) {
+#ifdef CONFIG_MMC_MULTIPLE_CARDS_CMD_SWITCH
+		if (host->boot_serial == oldcard->cid.serial) {
+			oldcards[0] = host->card;
+			oldcards[1] = host->card2;
+		}
+		else {
+			oldcards[0] = host->card2;
+			oldcards[1] = host->card;
+		}
+#else
+		oldcards[0] = host->card;
+		oldcards[1] = host->card2;
+#endif
+	} else {
+		oldcards[0] = NULL;
+		oldcards[1] = NULL;
+	}
+#endif
 
 	/* Set correct bus mode for MMC before attempting init */
 	if (!mmc_host_is_spi(host))
@@ -878,6 +1206,70 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 	/*
 	 * Fetch CID from card.
 	 */
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	/* NOT SUPPRT SPI */
+	BUG_ON(mmc_host_is_spi(host));
+
+	for (i = 0; i < 2; i++) {
+		oldcard = oldcards[i];
+		err = mmc_all_send_cid(host, cid);
+
+		if (err) {
+			if (i == 0)
+				goto err;
+			break;
+		}
+
+		if (oldcard) {
+			if (memcmp(cid, oldcard->raw_cid, sizeof(cid)) != 0) {
+				err = -ENOENT;
+				goto err;
+			}
+
+			card = oldcard;
+		} else {
+			/*
+			 * Allocate card structure.
+			 */
+			card = mmc_alloc_card(host, &mmc_type);
+			if (IS_ERR(card)) {
+				err = PTR_ERR(card);
+				goto err;
+			}
+
+			card->type = MMC_TYPE_MMC;
+#ifdef CONFIG_MMC_MULTIPLE_CARDS_CMD_SWITCH
+			if (host->rca[i] != 0)
+				card->rca = host->rca[i];	/* need to swap RCA */
+			else
+				card->rca = i + 1;
+#else
+			card->rca = i + 1;
+#endif
+
+			memcpy(card->raw_cid, cid, sizeof(card->raw_cid));
+		}
+
+		/*
+		 * For native busses:  set card RCA.
+		 */
+		err = mmc_set_relative_addr(card);
+		if (err)
+			goto free_card;
+		cards[i] = card;
+	}
+	host->card_num = i;
+
+#ifdef CONFIG_EMMC_50_FEATURE
+	if (host->card_num == 2)
+		msdc_restrict_cap_hs200(host);
+#endif
+
+	/*
+	 * For native busses:  quit open drain mode.
+	 */
+	mmc_set_bus_mode(host, MMC_BUSMODE_PUSHPULL);
+#else /* CONFIG_MMC_MULTIPLE_CARDS */
 	if (mmc_host_is_spi(host))
 		err = mmc_send_cid(host, cid);
 	else
@@ -917,7 +1309,13 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 
 		mmc_set_bus_mode(host, MMC_BUSMODE_PUSHPULL);
 	}
+#endif /* CONFIG_MMC_MULTIPLE_CARDS */
 
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	for (i = 0; i < host->card_num; i++) {
+		card = cards[i];
+		oldcard = oldcards[i];
+#endif /* CONFIG_MMC_MULTIPLE_CARDS */
 	if (!oldcard) {
 		/*
 		 * Fetch CSD from card.
@@ -933,7 +1331,39 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 		if (err)
 			goto free_card;
 	}
+#ifdef CONFIG_MMC_MULTIPLE_CARDS_CMD_SWITCH
+	}
+	/* 1st step above: get serial no. all devices */
 
+	/* 2nd step: multiple eMMC and first eMMC's RCA is different to booted device */
+	/*           -> save the RCA in order to swap these */
+	if (host->card_num >= 2) {
+		if (host->rca[0] == 0) {
+			if (host->boot_serial == 0) {
+				err = -ENODEV;
+				goto free_card;
+			}
+
+			if (host->boot_serial != cards[0]->cid.serial) {
+				host->rca[0] = cards[1]->rca;
+				host->rca[1] = cards[0]->rca;
+
+				mmc_remove_card(cards[0]);
+				mmc_remove_card(cards[1]);
+
+				return 0;
+			}
+		}
+	}
+	else {
+		host->boot_serial = cards[0]->cid.serial;
+	}
+
+	/* 3rd step: get other informations */
+	for (i = 0; i < host->card_num; i++) {
+		card = cards[i];
+		oldcard = oldcards[i];
+#endif
 	/*
 	 * Select card, as all following commands rely on that.
 	 */
@@ -947,13 +1377,28 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 		/*
 		 * Fetch and process extended CSD.
 		 */
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+		if (i == 0) {
+			err = mmc_get_ext_csd(card, &ext_csd);
+			if (err)
+				goto free_card;
+			err = mmc_read_ext_csd(card, ext_csd);
+			if (err)
+				goto free_card;
+		} else {
+			cards[i]->ext_csd = cards[0]->ext_csd;
+			if (cards[i]->ext_csd.sectors)
+				mmc_card_set_blockaddr(card);
 
+		}
+#else
 		err = mmc_get_ext_csd(card, &ext_csd);
 		if (err)
 			goto free_card;
 		err = mmc_read_ext_csd(card, ext_csd);
 		if (err)
 			goto free_card;
+#endif
 
 		/* If doing byte addressing, check if required to do sector
 		 * addressing.  Handle the case of <2GB cards needing sector
@@ -972,7 +1417,7 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 	 * bit.  This bit will be lost every time after a reset or power off.
 	 */
 	if (card->ext_csd.enhanced_area_en ||
-	    (card->ext_csd.rev >= 3 && (host->caps2 & MMC_CAP2_HC_ERASE_SZ))) {
+		(card->ext_csd.rev >= 3 && (host->caps2 & MMC_CAP2_HC_ERASE_SZ))) {
 		err = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL,
 				 EXT_CSD_ERASE_GROUP_DEF, 1,
 				 card->ext_csd.generic_cmd6_time);
@@ -1017,7 +1462,7 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 	 * set the notification byte in the ext_csd register of device
 	 */
 	if ((host->caps2 & MMC_CAP2_POWEROFF_NOTIFY) &&
-	    (card->ext_csd.rev >= 6)) {
+	    (card->ext_csd.rev >= 6) && (card->quirks & MMC_QUIRK_PON)) {
 		err = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL,
 				 EXT_CSD_POWER_OFF_NOTIFICATION,
 				 EXT_CSD_POWER_ON,
@@ -1038,6 +1483,12 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 	 */
 	if (card->ext_csd.hs_max_dtr != 0) {
 		err = 0;
+#ifdef CONFIG_EMMC_50_FEATURE
+	if (card->ext_csd.hs_max_dtr > 200000000 &&
+		host->caps2 & MMC_CAP2_HS400)
+		err = mmc_select_hs400(card);
+		else
+#endif
 		if (card->ext_csd.hs_max_dtr > 52000000 &&
 		    host->caps2 & MMC_CAP2_HS200)
 			err = mmc_select_hs200(card);
@@ -1054,11 +1505,18 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 			       mmc_hostname(card->host));
 			err = 0;
 		} else {
+#ifdef CONFIG_EMMC_50_FEATURE
+			if (card->ext_csd.hs_max_dtr > 200000000 &&
+					host->caps2 & MMC_CAP2_HS400) {
+				mmc_card_set_hs400(card);
+				mmc_set_timing(card->host, MMC_TIMING_MMC_HS400);
+				mmc_test_hs400_tune(card);
+			}else
+#endif
 			if (card->ext_csd.hs_max_dtr > 52000000 &&
-			    host->caps2 & MMC_CAP2_HS200) {
+					host->caps2 & MMC_CAP2_HS200) {
 				mmc_card_set_hs200(card);
-				mmc_set_timing(card->host,
-					       MMC_TIMING_MMC_HS200);
+				mmc_set_timing(card->host, MMC_TIMING_MMC_HS200);
 			} else {
 				mmc_card_set_highspeed(card);
 				mmc_set_timing(card->host, MMC_TIMING_MMC_HS);
@@ -1070,8 +1528,11 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 	 * Compute bus speed.
 	 */
 	max_dtr = (unsigned int)-1;
-
-	if (mmc_card_highspeed(card) || mmc_card_hs200(card)) {
+	if (mmc_card_highspeed(card) ||
+#ifdef CONFIG_EMMC_50_FEATURE
+		mmc_card_hs400(card) ||
+#endif
+		mmc_card_hs200(card)) {
 		if (max_dtr > card->ext_csd.hs_max_dtr)
 			max_dtr = card->ext_csd.hs_max_dtr;
 		if (mmc_card_highspeed(card) && (max_dtr > 52000000))
@@ -1080,7 +1541,25 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 		max_dtr = card->csd.max_dtr;
 	}
 
+#if defined(CONFIG_MMC_MULTIPLE_CARDS) && defined(CONFIG_MMC_HS200)
+	}
+
+	for (i = 0; i < host->card_num; i++) {
+		card = cards[i];
+		oldcard = oldcards[i];
+	
+	/*Select card, as all following commands rely on that.*/
+	if (!mmc_host_is_spi(host)) {
+		err = mmc_select_card(card);
+		if (err)
+			goto free_card;
+	}
+
 	mmc_set_clock(host, max_dtr);
+
+#else  /* CONFIG_MMC_MULTIPLE_CARDS */
+	mmc_set_clock(host, max_dtr);		
+#endif /* CONFIG_MMC_MULTIPLE_CARDS */
 
 	/*
 	 * Indicate DDR mode (if supported).
@@ -1098,6 +1577,18 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 				ddr = MMC_1_2V_DDR_MODE;
 	}
 
+#ifdef CONFIG_EMMC_50_FEATURE
+	/*
+	 * Indicate HS400 SDR mode (if supported).
+	 */
+
+	if (mmc_card_hs400(card)) {
+		err = mmc_select_powerclass(card, EXT_CSD_DDR_BUS_WIDTH_8, ext_csd);
+		if (err)
+			pr_warning("%s: power class selection to 8bit DDR failed\n", mmc_hostname(card->host));
+
+    }
+#endif
 	/*
 	 * Indicate HS200 SDR mode (if supported).
 	 */
@@ -1142,8 +1633,11 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 	 * Activate wide bus and DDR (if supported).
 	 */
 	if (!mmc_card_hs200(card) &&
-	    (card->csd.mmca_vsn >= CSD_SPEC_VER_4) &&
-	    (host->caps & (MMC_CAP_4_BIT_DATA | MMC_CAP_8_BIT_DATA))) {
+#ifdef CONFIG_EMMC_50_FEATURE
+		!mmc_card_hs400(card) &&
+#endif
+		(card->csd.mmca_vsn >= CSD_SPEC_VER_4) &&
+		(host->caps & (MMC_CAP_4_BIT_DATA | MMC_CAP_8_BIT_DATA))) {
 		static unsigned ext_csd_bits[][2] = {
 			{ EXT_CSD_BUS_WIDTH_8, EXT_CSD_DDR_BUS_WIDTH_8 },
 			{ EXT_CSD_BUS_WIDTH_4, EXT_CSD_DDR_BUS_WIDTH_4 },
@@ -1261,8 +1755,9 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 	 * If cache size is higher than 0, this indicates
 	 * the existence of cache and it can be turned on.
 	 */
+#ifndef CONFIG_MTK_EMMC_CACHE
 	if ((host->caps2 & MMC_CAP2_CACHE_CTRL) &&
-			card->ext_csd.cache_size > 0) {
+		(card->ext_csd.cache_size > 0)) {
 		err = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL,
 				EXT_CSD_CACHE_CTRL, 1,
 				card->ext_csd.generic_cmd6_time);
@@ -1282,7 +1777,7 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 			card->ext_csd.cache_ctrl = 1;
 		}
 	}
-
+#endif
 	/*
 	 * The mandatory minimum values are defined for packed command.
 	 * read: 5, write: 3
@@ -1306,8 +1801,39 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 		}
 	}
 
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+#ifdef CONFIG_MMC_MULTIPLE_CARDS_CMD_SWITCH
+		if (host->boot_serial == cards[i]->cid.serial)
+			host->card = cards[i];
+		else
+			host->card2 = cards[i];
+#else
+		if (i == 0)
+			host->card = cards[0];
+		else
+			host->card2 = cards[1];
+#endif
+	}
+#else /* CONFIG_MMC_MULTIPLE_CARDS */
 	if (!oldcard)
 		host->card = card;
+#endif /* CONFIG_MMC_MULTIPLE_CARDS */
+
+#ifdef CONFIG_MTK_EMMC_SUPPORT_OTP
+	/* enable hc erase grp size */
+	pr_info("switch to hc erase grp size\n");
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	for (i = 0; i < host->card_num; i++) {
+		card = cards[i];
+	mmc_select_card(card);
+#endif /* CONFIG_MMC_MULTIPLE_CARDS */
+	err = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL,
+		EXT_CSD_ERASE_GROUP_DEF, 1, 0);
+	card->ext_csd.erase_group_def = 1;
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	}
+#endif /* CONFIG_MMC_MULTIPLE_CARDS */
+#endif
 
 	mmc_free_ext_csd(ext_csd);
 	return 0;
@@ -1315,11 +1841,80 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 free_card:
 	if (!oldcard)
 		mmc_remove_card(card);
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	if (oldcards[1])
+		mmc_remove_card(cards[1]);
+#endif /* CONFIG_MMC_MULTIPLE_CARDS */
 err:
 	mmc_free_ext_csd(ext_csd);
 
 	return err;
 }
+
+
+int mmc_emmc_power_cycle(struct mmc_host *host, u32 ocr, struct mmc_card *card)
+{
+	int err = -1;
+
+#ifdef CONFIG_MMC_MULTIPLE_CARDS_CMD_SWITCH
+	u32 rca = 0;
+    struct mmc_card *oldcard = NULL;
+
+    rca = (host->select) >> 16;
+    printk(KERN_ERR "%s rca(%d) select(%d) \n", __func__, rca, host->select);
+
+    if (host->card_num >= 2) {
+
+        if (host->card->cid.serial < host->card2->cid.serial) {
+            oldcard = host->card;
+        } else {
+            oldcard = host->card2;
+        }
+
+        err = mmc_init_card(host, ocr, oldcard);
+        if (err)
+            goto err;
+
+        if (host->card->rca == rca) {
+            card = host->card;
+        } else if(host->card2->rca == rca) {
+            card = host->card2;
+        } else {
+            err = -1;
+            goto err;
+        }
+    } else {
+        err = mmc_init_card(host, ocr, host->card);
+        if (err)
+            goto err;
+
+        card = host->card;
+    }
+#else  /*CONFIG_MMC_MULTIPLE_CARDS_CMD_SWITCH*/
+    err = mmc_init_card(host, ocr, host->card);
+    if (err)
+        goto err;
+
+    card = host->card;
+#endif /*CONFIG_MMC_MULTIPLE_CARDS_CMD_SWITCH*/
+
+    err = mmc_select_card(card);
+    printk(KERN_ERR "%s  error(%d)\n", __func__, err);
+    
+    return err;
+
+err:
+    printk(KERN_ERR "%s fail err(%d)\n", __func__, err);
+    
+    return err;
+}
+
+#ifdef CONFIG_ICX_MMC_EXTCSD_EXTENSION
+int mmc_init_card_ext(struct mmc_host *host, u32 ocr, struct mmc_card *oldcard)
+{
+	return mmc_init_card(host, ocr, oldcard);
+}
+#endif /*CONFIG_ICX_MMC_EXTCSD_EXTENSION*/
 
 static int mmc_can_poweroff_notify(const struct mmc_card *card)
 {
@@ -1337,6 +1932,9 @@ static int mmc_poweroff_notify(struct mmc_card *card, unsigned int notify_type)
 	if (notify_type == EXT_CSD_POWER_OFF_LONG)
 		timeout = card->ext_csd.power_off_longtime;
 
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	mmc_select_card(card);
+#endif
 	err = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL,
 			 EXT_CSD_POWER_OFF_NOTIFICATION,
 			 notify_type, timeout);
@@ -1360,6 +1958,12 @@ static void mmc_remove(struct mmc_host *host)
 
 	mmc_remove_card(host->card);
 	host->card = NULL;
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	if (host->card_num == 2)
+		mmc_remove_card(host->card2);
+	host->card2 = NULL;
+#endif /* CONFIG_MMC_MULTIPLE_CARDS */
+
 }
 
 /*
@@ -1367,7 +1971,17 @@ static void mmc_remove(struct mmc_host *host)
  */
 static int mmc_alive(struct mmc_host *host)
 {
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	int err;
+
+	err = mmc_send_status(host->card, NULL);
+	if (host->card_num == 2)
+		err |= mmc_send_status(host->card2, NULL);
+	
+	return err;
+#else
 	return mmc_send_status(host->card, NULL);
+#endif
 }
 
 /*
@@ -1402,9 +2016,15 @@ static void mmc_detect(struct mmc_host *host)
 /*
  * Suspend callback from host.
  */
+
+#define LINUX_34_DEBUG   (1)
 static int mmc_suspend(struct mmc_host *host)
 {
 	int err = 0;
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	struct mmc_card *card;
+	int i;
+#endif
 
 	BUG_ON(!host);
 	BUG_ON(!host->card);
@@ -1415,13 +2035,59 @@ static int mmc_suspend(struct mmc_host *host)
 	if (err)
 		goto out;
 
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	for (i = 0; i < host->card_num; i++) {
+		if (i == 0)
+			card = host->card; 
+		else
+			card = host->card2; 
+
+		if (mmc_can_poweroff_notify(card))
+			err = mmc_poweroff_notify(card, EXT_CSD_POWER_OFF_SHORT);
+#if (1 == LINUX_34_DEBUG)
+		else if (mmc_card_can_sleep(host)) {
+			err = mmc_card_sleep(host);
+			if (!err)
+				mmc_card_set_sleep(card);
+		}
+#else
+		else if (mmc_card_can_sleep(host))
+			err = mmc_card_sleep(host);
+#endif
+		else if (!mmc_host_is_spi(host))
+			err = mmc_deselect_cards(host);
+	}
+#else /* CONFIG_MMC_MULTIPLE_CARDS */
 	if (mmc_can_poweroff_notify(host->card))
 		err = mmc_poweroff_notify(host->card, EXT_CSD_POWER_OFF_SHORT);
+#if (1 == LINUX_34_DEBUG)
+	else if (mmc_card_can_sleep(host)) {
+		err = mmc_card_sleep(host);
+		if (!err)
+			mmc_card_set_sleep(host->card);
+	}
+
+#else
 	else if (mmc_card_can_sleep(host))
 		err = mmc_card_sleep(host);
+#endif
 	else if (!mmc_host_is_spi(host))
 		err = mmc_deselect_cards(host);
+#endif /* CONFIG_MMC_MULTIPLE_CARDS */
+
+#ifdef CONFIG_EMMC_50_FEATURE
+	host->card->state &= ~(MMC_STATE_HIGHSPEED | MMC_STATE_HIGHSPEED_200 | MMC_STATE_HIGHSPEED_400);
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	if (host->card2)
+		host->card2->state &= ~(MMC_STATE_HIGHSPEED | MMC_STATE_HIGHSPEED_200 | MMC_STATE_HIGHSPEED_400);
+#endif
+#else
 	host->card->state &= ~(MMC_STATE_HIGHSPEED | MMC_STATE_HIGHSPEED_200);
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	if (host->card2)
+		host->card2->state &= ~(MMC_STATE_HIGHSPEED | MMC_STATE_HIGHSPEED_200);
+#endif
+#endif
 
 out:
 	mmc_release_host(host);
@@ -1441,10 +2107,38 @@ static int mmc_resume(struct mmc_host *host)
 	BUG_ON(!host);
 	BUG_ON(!host->card);
 
+#if (1 == LINUX_34_DEBUG)
+
+	mmc_claim_host(host);
+	if (mmc_card_is_sleep(host->card)) {
+		err = mmc_card_awake(host);
+		mmc_card_clr_sleep(host->card);
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+		if (host->card2)
+			mmc_card_clr_sleep(host->card2);
+#endif
+	} else
+		err = mmc_init_card(host, host->ocr, host->card);
+#ifdef CONFIG_MTK_EMMC_CACHE
+	/* do enable the cache feature when eMMC is resumed by wake up. */
+	if (!err)
+		mmc_cache_ctrl(host, 1);
+#endif
+	mmc_release_host(host);
+
+#else
 	mmc_claim_host(host);
 	err = mmc_init_card(host, host->ocr, host->card);
 	mmc_release_host(host);
-
+#endif
+	/*
+	 * emmc resume fail is a critical issue, and kernel info should better be dump out
+	 */
+	if (err) {
+		printk(KERN_ERR "[%s]: fatal error, emmc resume failed, err=%d\n", __func__, err);
+		BUG_ON(err);
+	}
+	
 	return err;
 }
 
@@ -1452,7 +2146,19 @@ static int mmc_power_restore(struct mmc_host *host)
 {
 	int ret;
 
+#ifdef CONFIG_EMMC_50_FEATURE
+	host->card->state &= ~(MMC_STATE_HIGHSPEED | MMC_STATE_HIGHSPEED_200 | MMC_STATE_HIGHSPEED_400);
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	if (host->card2)
+		host->card2->state &= ~(MMC_STATE_HIGHSPEED | MMC_STATE_HIGHSPEED_200 | MMC_STATE_HIGHSPEED_400);
+#endif
+#else
 	host->card->state &= ~(MMC_STATE_HIGHSPEED | MMC_STATE_HIGHSPEED_200);
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	if (host->card2)
+		host->card2->state &= ~(MMC_STATE_HIGHSPEED | MMC_STATE_HIGHSPEED_200);
+#endif
+#endif
 	mmc_claim_host(host);
 	ret = mmc_init_card(host, host->ocr, host->card);
 	mmc_release_host(host);
@@ -1529,11 +2235,18 @@ static void mmc_attach_bus_ops(struct mmc_host *host)
 int mmc_attach_mmc(struct mmc_host *host)
 {
 	int err;
+	int err_pon;
 	u32 ocr;
 
 	BUG_ON(!host);
 	WARN_ON(!host->claimed);
 
+#ifdef CONFIG_MMC_MULTIPLE_CARDS_CMD_SWITCH
+	/* save a serial no. of booted device */
+	host->boot_serial = mmc_boot_serial;
+
+	mt_set_gpio_out(GPIO22, GPIO_OUT_ONE);	/* emmc2_en */
+#endif
 	/* Set correct bus mode for MMC before attempting attach */
 	if (!mmc_host_is_spi(host))
 		mmc_set_bus_mode(host, MMC_BUSMODE_OPENDRAIN);
@@ -1583,13 +2296,91 @@ int mmc_attach_mmc(struct mmc_host *host)
 	if (err)
 		goto err;
 
+#ifdef CONFIG_MMC_MULTIPLE_CARDS_CMD_SWITCH
+	/* If there are multiple eMMC cards and first one's RCA is different to booted device, */
+	/* reinitialize eMMC cards in order to swap their RCA */
+	if ((host->card_num >= 2) && (host->rca[0] != 0)) {
+		err = mmc_init_card(host, host->ocr, NULL);
+		if (err)
+			goto err;
+	}
+#endif
+
+#ifdef CONFIG_AMAZON_METRICS_LOG
+	metrics_delaywork_queue(host);
+#endif /* CONFIG_AMAZON_METRICS_LOG */
+
 	mmc_release_host(host);
 	err = mmc_add_card(host->card);
+
+	if ((host->caps2 & MMC_CAP2_POWEROFF_NOTIFY) &&
+		(host->card->ext_csd.rev >= 6) && (host->card->quirks & MMC_QUIRK_PON)) {
+		if (host->card->ext_csd.rev >= 6) {
+			err_pon = mmc_switch(host->card, EXT_CSD_CMD_SET_NORMAL,
+					 EXT_CSD_POWER_OFF_NOTIFICATION,
+					 EXT_CSD_POWER_ON,
+					 host->card->ext_csd.generic_cmd6_time);
+			if (err_pon && err_pon != -EBADMSG)
+				pr_err("mmc_switch error %d", err_pon);
+
+			if (!err_pon)
+				host->card->ext_csd.power_off_notification = EXT_CSD_POWER_ON;
+		}
+	}
+
 	mmc_claim_host(host);
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	if (err) {
+#ifdef CONFIG_MTK_EMMC_SUPPORT
+		/*err = init_pmt();*/
+		host->card_init_complete(host);
+#endif
+		goto remove_card;
+	}
+
+	if (host->card_num == 2) {
+		mmc_release_host(host);
+		err = mmc_add_card(host->card2);
+
+		/* NOTE:                                                     */
+		/*   Not implemented the process related to POWEROFF_NOTIFY. */
+		/*   Because of MMC_CAP2_POWEROFF_NOTIFY hasn't been set.    */
+
+		mmc_claim_host(host);
+		if (err) {
+#ifdef CONFIG_MTK_EMMC_SUPPORT
+			/*err = init_pmt();*/
+			host->card_init_complete(host);
+#endif
+			goto remove_card2;
+		}
+	}
+#endif /* CONFIG_MMC_MULTIPLE_CARDS */
+
+#ifdef CONFIG_MTK_EMMC_CACHE
+	if (!mmc_cache_ctrl(host, 1))
+		pr_info("[%s]: cache_size=%dKB, cache_ctrl=%d\n", __func__,
+				(host->card->ext_csd.cache_size/8), host->card->ext_csd.cache_ctrl);
+#endif
+#ifdef CONFIG_MTK_EMMC_SUPPORT
+	/*err = init_pmt();*/
+	host->card_init_complete(host);
+#endif
+
+#ifndef CONFIG_MMC_MULTIPLE_CARDS
 	if (err)
 		goto remove_card;
+#endif
 
 	return 0;
+
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+remove_card2:
+	mmc_release_host(host);
+	mmc_remove_card(host->card2);
+	mmc_claim_host(host);
+	host->card2 = NULL;
+#endif
 
 remove_card:
 	mmc_release_host(host);

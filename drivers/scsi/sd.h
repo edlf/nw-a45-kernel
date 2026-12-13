@@ -1,3 +1,9 @@
+/*
+ * ChangeLog:
+ *   2015 changed by Sony Corporation
+ *     Implement ICX platform features.
+ */
+
 #ifndef _SCSI_DISK_H
 #define _SCSI_DISK_H
 
@@ -86,6 +92,12 @@ struct scsi_disk {
 	unsigned	lbpvpd : 1;
 	unsigned	ws10 : 1;
 	unsigned	ws16 : 1;
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+	spinlock_t		lock_media_notify;
+/*! @note update headers in vendor/sony/msc-host */
+	unsigned		media_notify_present_prev;
+	unsigned		media_notify_present;
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
 };
 #define to_scsi_disk(obj) container_of(obj,struct scsi_disk,dev)
 

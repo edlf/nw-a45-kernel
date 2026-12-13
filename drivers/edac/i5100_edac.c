@@ -1,4 +1,10 @@
 /*
+* Copyright (C) 2015 MediaTek Inc.
+* Modification based on code covered by the below mentioned copyright
+* and/or permission notice(s).
+*/
+
+/*
  * Intel 5100 Memory Controllers kernel module
  *
  * This file may be distributed under the terms of the

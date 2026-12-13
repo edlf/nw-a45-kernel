@@ -1,7 +1,15 @@
 /*
+ * Copyright 2016 Sony Corporation
+ * File changed on 2016-01-20
+ */
+/*
  *   (Tentative) USB Audio Driver for ALSA
  *
  *   Copyright (c) 2002 by Takashi Iwai <tiwai@suse.de>
+ *   Copyright (C) 2017 Mediatek Inc.
+ *
+ *   Copyright 2015 Sony Corporation.
+ *   Author: Sony Corporation.
  *
  *   Many codes borrowed from audio.c by
  *	    Alan Cox (alan@lxorguk.ukuu.org.uk)
@@ -32,6 +40,11 @@
  *     indeed an AC3 stream packed in SPDIF frames (i.e. no real AC3 stream).
  */
 
+/*
+ * ChangeLog:
+ *   2015 changed by Sony Corporation
+ *     Add SONY sound platform features.
+ */
 
 #include <linux/bitops.h>
 #include <linux/init.h>
@@ -53,6 +66,11 @@
 #include <sound/pcm_params.h>
 #include <sound/initval.h>
 
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+#include <linux/switch.h>
+#include <sound/core_icx.h>
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
+
 #include "usbaudio.h"
 #include "card.h"
 #include "midi.h"
@@ -67,6 +85,8 @@
 #include "power.h"
 #include "stream.h"
 
+#define UAC_HOST_INDEX	4
+
 MODULE_AUTHOR("Takashi Iwai <tiwai@suse.de>");
 MODULE_DESCRIPTION("USB Audio");
 MODULE_LICENSE("GPL");
@@ -79,7 +99,7 @@ static bool enable[SNDRV_CARDS] = SNDRV_DEFAULT_ENABLE_PNP;/* Enable this card *
 /* Vendor/product IDs for this card */
 static int vid[SNDRV_CARDS] = { [0 ... (SNDRV_CARDS-1)] = -1 };
 static int pid[SNDRV_CARDS] = { [0 ... (SNDRV_CARDS-1)] = -1 };
-static int nrpacks = 8;		/* max. number of packets per urb */
+static int nrpacks = 64; //8;		/* max. number of packets per urb */
 static int device_setup[SNDRV_CARDS]; /* device parameter for this card */
 static bool ignore_ctl_error;
 static bool autoclock = true;
@@ -112,6 +132,19 @@ MODULE_PARM_DESC(autoclock, "Enable auto-clock selection for UAC2 devices (defau
 static DEFINE_MUTEX(register_mutex);
 static struct snd_usb_audio *usb_chip[SNDRV_CARDS];
 static struct usb_driver usb_audio_driver;
+
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+/* USB Audio switch name.
+   See framework/base/services/core/java/com/android/server/WiredAccessoryManager.java::
+       NAME_USB_AUDIO
+*/
+static const char	*snd_usb_sw_name = "usb_audio";
+
+/*! Android connect/disconnect event notifier, one object in system.
+    So /sys/class/switch/usb_audio will notifies several USB Audio devices state.
+*/
+static struct snd_switch_dev	snd_usb_sw;
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
 
 /*
  * disconnect streams
@@ -248,12 +281,15 @@ static int snd_usb_create_streams(struct snd_usb_audio *chip, int ctrlif)
 			snd_printk(KERN_INFO "skipping empty audio interface (v1)\n");
 			return -EINVAL;
 		}
+        chip->assoc_intf_num = h1->bInCollection;
+        chip->first_intf_num = 1;
 
 		if (h1->bLength < sizeof(*h1) + h1->bInCollection) {
 			snd_printk(KERN_ERR "invalid UAC_HEADER (v1)\n");
 			return -EINVAL;
 		}
-
+        printk("[USB]%s:%d UAC1 bInCollection:%d\n", __FUNCTION__, __LINE__,
+                    h1->bInCollection);
 		for (i = 0; i < h1->bInCollection; i++)
 			snd_usb_create_stream(chip, ctrlif, h1->baInterfaceNr[i]);
 
@@ -283,7 +319,12 @@ static int snd_usb_create_streams(struct snd_usb_audio *chip, int ctrlif)
 			snd_printk(KERN_ERR "Audio class v2 interfaces need an interface association\n");
 			return -EINVAL;
 		}
+        chip->assoc_intf_num = assoc->bInterfaceCount;
+        chip->first_intf_num = assoc->bFirstInterface;
 
+        printk("[USB]%s:%d UAC2 bInterfaceCount:%d first:%d\n", __FUNCTION__, __LINE__,
+                    assoc->bInterfaceCount,
+                    assoc->bFirstInterface);
 		for (i = 0; i < assoc->bInterfaceCount; i++) {
 			int intf = assoc->bFirstInterface + i;
 
@@ -356,7 +397,7 @@ static int snd_usb_audio_create(struct usb_device *dev, int idx,
 		return -ENXIO;
 	}
 
-	err = snd_card_create(index[idx], id[idx], THIS_MODULE, 0, &card);
+	err = snd_card_create(UAC_HOST_INDEX, id[idx], THIS_MODULE, 0, &card);
 	if (err < 0) {
 		snd_printk(KERN_ERR "cannot create card instance %d\n", idx);
 		return err;
@@ -458,6 +499,199 @@ static int snd_usb_audio_create(struct usb_device *dev, int idx,
 	return 0;
 }
 
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+/*! Additional switch event message information order. */
+enum switch_env {
+	SWITCH_ENV_USB_PATH = 0,
+	SWITCH_ENV_USB_PRODUCT,
+	SWITCH_ENV_USB_DEVPATH,
+	SWITCH_ENV_USB_SPEED,
+	SWITCH_ENV_SND_CARD,
+	SWITCH_ENV_SND_PLAYBACKS,
+	SWITCH_ENV_NUM
+};
+
+/*! play back node number digits and separator in SOUND_PLAYBACKS */
+#define	SWITCH_ENV_ONE_PLAYBACK	(3+1)	/* NNN, or NNN\0 */
+
+/*! Send connect/disconnect event by "switch" uevent.
+    @param state uevent state _CONNECT, _DISCONNECT
+    @param usb_dev points usb_device structure, \
+                   to append device name, product name, \
+                   and device path to event message.
+    @param chip points snd_usb_audio, \
+                to append card number, and playback nodes to event message.
+*/
+static int snd_usb_audio_switch_event(int state, struct usb_device *usb_dev, struct snd_usb_audio *chip)
+{	struct env_vars {
+		char usb_path[32];				/* 0. Holds "DEVNAME=bus/usb/%03d/%03d" usb device path. */
+		char usb_product[32];				/* 1. Holds "PRODUCT=%.4x/%.4x/%.4x" VID/PID/bcdDevice. */
+		char usb_devpath[16+60+(2+3*8)*8+8];		/* 2. Holds "USB_DEVPATH=/devices/platform/.../usbN/N-M"  */
+		char usb_speed[16+20];				/* 3. Holds "USB_SPEED=" */
+		char snd_card[16+4+10+4];			/* 4. Holds "SOUND_CARD=%d" sound card number. */
+		char snd_playbacks[20+(SWITCH_ENV_ONE_PLAYBACK)*16];	/* 5. Holds "SOUND_PLAYBACKS=[%u,]...%u" */
+
+		char *envp[SWITCH_ENV_NUM];
+	};
+
+	struct	env_vars	*temp;
+	int	env_nums;
+	int	result;
+
+	result = 0;
+	env_nums = SWITCH_ENV_NUM;
+	temp = (struct env_vars*)kzalloc(sizeof(*temp), GFP_KERNEL);
+	if (temp != NULL) {
+		/* Allocated message buffer. */
+		char			*kobj_path;
+		int			playbacks_rem;
+		char			*playbacks;
+		struct snd_usb_stream	*as;
+		int			as_num;
+		ssize_t			len;
+		const char		*speed;
+
+		/* Add USB device path, bus numner / device number. */
+		snprintf(&(temp->usb_path[0]), sizeof(temp->usb_path),
+			"DEVNAME=bus/usb/%03d/%03d",
+			usb_dev->bus->busnum, usb_dev->devnum
+		);
+		temp->envp[SWITCH_ENV_USB_PATH] = &(temp->usb_path[0]);
+
+		/* Add USB vendor / product / device version number. */
+		snprintf(&(temp->usb_product[0]), sizeof(temp->usb_product),
+			"PRODUCT=%.4x/%.4x/%.4x",
+			le16_to_cpu(usb_dev->descriptor.idVendor),
+			le16_to_cpu(usb_dev->descriptor.idProduct),
+			le16_to_cpu(usb_dev->descriptor.bcdDevice)
+		);
+		temp->envp[SWITCH_ENV_USB_PRODUCT] = &(temp->usb_product[0]);
+
+		/* Add usb device path under sysfs. */
+		kobj_path = kobject_get_path(&(usb_dev->dev.kobj), GFP_KERNEL);
+		if (kobj_path != NULL) {
+			snprintf(&(temp->usb_devpath[0]), sizeof(temp->usb_devpath),
+				"USB_DEVPATH=%s",
+				kobj_path
+			);
+			temp->envp[SWITCH_ENV_USB_DEVPATH] = &(temp->usb_devpath[0]);
+			kfree(kobj_path);
+		} else {
+			printk(KERN_ERR "%s: Can not allocate USB kobject path.\n", __func__);
+			result = -ENOMEM;
+		}
+
+		/* Add USB speed. */
+		speed = "0";
+		switch (usb_dev->speed) {
+			case USB_SPEED_LOW:
+				speed ="1.5";
+				break;
+			case USB_SPEED_UNKNOWN:
+			case USB_SPEED_FULL:
+				speed = "12";
+				break;
+			case USB_SPEED_HIGH:
+				speed = "480";
+				break;
+			case USB_SPEED_SUPER:
+				speed = "5000";
+				break;
+			default:
+				/* keep default value "0". */
+				break;
+		}
+		snprintf(&(temp->usb_speed[0]), sizeof(temp->usb_speed),
+			"USB_SPEED=%s",
+			speed
+		);
+		temp->envp[SWITCH_ENV_USB_SPEED] = &(temp->usb_speed[0]);
+
+		/* Add sound card number. */
+		snprintf(&(temp->snd_card[0]), sizeof(temp->snd_card),
+			"SOUND_CARD=%d",
+			chip->card->number
+		);
+		temp->envp[SWITCH_ENV_SND_CARD] = &(temp->snd_card[0]);
+
+		/* Add playback device(s) in card. */
+		as_num = 0;
+		playbacks_rem = sizeof(temp->snd_playbacks);
+		playbacks = &(temp->snd_playbacks[0]);
+		len = snprintf(playbacks, sizeof(temp->snd_playbacks), "%s", "SOUND_PLAYBACKS=");
+		playbacks += len;
+		playbacks_rem -= len;
+		list_for_each_entry_reverse(as, &(chip->pcm_list), list) {
+			/* For all usb audio stream(s) in this USB audio device. */
+			struct snd_pcm	*pcm;
+			int		pcm_dev;
+
+			pcm = as->pcm;
+			if (pcm == NULL) {
+				printk(KERN_ERR "%s: Usb audio stream is not assigned to pcm. as_num=%d\n", __func__, as_num);
+				continue;
+			}
+
+			/* Valid sound PCM device pointer. */
+			pcm_dev = pcm->device;
+
+			/* Check sound device number, we expect that the device number in 0..14. */
+			if ((pcm_dev < 0) || (pcm_dev > 999)) {
+				printk(KERN_ERR "%s: Unexpected PCM device number. as_num=%d, pcm_dev=%d\n", __func__, as_num, pcm_dev);
+				result = -ERANGE;
+				continue;
+			}
+
+			if (pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream_count == 0) {
+				/* Playback stream doesn't have substreams,
+				   i.e. No playback stream in snd_pcm.
+				*/
+				continue;
+			}
+
+			/* PCM device has playback substream(s). */
+			if (playbacks_rem <= SWITCH_ENV_ONE_PLAYBACK) {
+				printk(KERN_ERR "%s: Too many playback nodes. as_num=%d\n", __func__, as_num);
+				result = -E2BIG;
+				break;
+			}
+
+			/* Separate by ',' */
+			if (as_num > 0) {
+				*playbacks = ',';
+				playbacks++;
+				playbacks_rem--;
+			}
+
+			/* Append playback device number. */
+			len = snprintf(playbacks, SWITCH_ENV_ONE_PLAYBACK, "%d", pcm_dev);
+			playbacks += len;
+			playbacks_rem -= len;
+			as_num++;
+		}
+		/* Termnate with NUL character. */
+		*playbacks = 0;
+		temp->envp[SWITCH_ENV_SND_PLAYBACKS] = &(temp->snd_playbacks[0]);
+	} else {
+		printk(KERN_ERR "%s: Not enough memory to send switch event.\n", __func__);
+		result = -ENOMEM;
+		env_nums = 0;
+	}
+
+	down(&(snd_usb_sw.sem));
+	if (test_bit(SND_SWITCH_FLAGS_INITIALIZED, &(snd_usb_sw.flags)) != 0) {
+		/* USB Audio switch object available. */
+		/* Notify USB Audio device connected. */
+		switch_set_state_with_env(&(snd_usb_sw.sw), state, &(temp->envp[0]), env_nums);
+	}
+	up(&(snd_usb_sw.sem));
+
+	/* @note kfree do nothing with NULL pointer. */
+	kfree(temp);
+	return result;
+}
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
+
 /*
  * probe the active usb device
  *
@@ -558,6 +792,10 @@ snd_usb_audio_probe(struct usb_device *dev,
 		goto __error;
 	}
 
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+	snd_usb_audio_switch_event(SND_SWITCH_STATE_CONNECTED, dev, chip);
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
+
 	usb_chip[chip->index] = chip;
 	chip->num_interfaces++;
 	chip->probing = 0;
@@ -595,6 +833,11 @@ static void snd_usb_audio_disconnect(struct usb_device *dev,
 
 	mutex_lock(&register_mutex);
 	chip->num_interfaces--;
+
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+	snd_usb_audio_switch_event(SND_SWITCH_STATE_DISCONNECTED, dev, chip);
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
+
 	if (chip->num_interfaces <= 0) {
 		snd_card_disconnect(card);
 		/* release the pcm resources */
@@ -760,11 +1003,55 @@ static int __init snd_usb_audio_init(void)
 		printk(KERN_WARNING "invalid nrpacks value.\n");
 		return -EINVAL;
 	}
+#if (!defined(CONFIG_ARCH_MT8590_ICX))
+/* Original code. */
 	return usb_register(&usb_audio_driver);
+
+#else /* (!defined(CONFIG_ARCH_MT8590_ICX)) */
+/* ICX platform code. */
+	/* always do */ {
+		int	ret;
+		sema_init(&(snd_usb_sw.sem), 1);
+		/* @note all other members {dev, index, state} are
+		   initialized/setuped in drivers/switch/switch_class.c.
+		*/
+		snd_usb_sw.sw.name = snd_usb_sw_name;
+		ret = switch_dev_register(&(snd_usb_sw.sw));
+		if (ret != 0) {
+			printk(KERN_ERR "%s: Can not register switch class device. ret=%d\n", __func__, ret);
+			goto out_err_sw;
+		}
+		set_bit(SND_SWITCH_FLAGS_INITIALIZED, &(snd_usb_sw.flags));
+		ret = usb_register(&usb_audio_driver);
+		if (ret != 0) {
+			printk(KERN_ERR "%s: Can not register USB Audio class driver. ret=%d\n", __func__, ret);
+			goto out_err_usb_register;
+		}
+		return ret;
+out_err_usb_register:
+		down(&(snd_usb_sw.sem));
+		switch_dev_unregister(&(snd_usb_sw.sw));
+		clear_bit(SND_SWITCH_FLAGS_INITIALIZED, &(snd_usb_sw.flags));
+		up(&(snd_usb_sw.sem));
+out_err_sw:
+		return ret;
+	}
+	/* May not come here. */
+	return -ENODEV;
+#endif /* (!defined(CONFIG_ARCH_MT8590_ICX)) */
 }
 
 static void __exit snd_usb_audio_cleanup(void)
 {
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+	down(&(snd_usb_sw.sem));
+	if (test_bit(SND_SWITCH_FLAGS_INITIALIZED, &(snd_usb_sw.flags)) != 0) {
+		/* USB Audio switch object available. */
+		switch_dev_unregister(&(snd_usb_sw.sw));
+		clear_bit(SND_SWITCH_FLAGS_INITIALIZED, &(snd_usb_sw.flags));
+	}
+	up(&(snd_usb_sw.sem));
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
 	usb_deregister(&usb_audio_driver);
 }
 

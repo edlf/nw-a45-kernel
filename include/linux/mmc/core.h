@@ -1,4 +1,13 @@
 /*
+ * Copyright 2018 Sony Corporation
+ */
+/*
+* Copyright (C) 2015 MediaTek Inc.
+* Modification based on code covered by the below mentioned copyright
+* and/or permission notice(s).
+*/
+
+/*
  *  linux/include/linux/mmc/core.h
  *
  * This program is free software; you can redistribute it and/or modify
@@ -14,6 +23,7 @@
 struct request;
 struct mmc_data;
 struct mmc_request;
+
 
 struct mmc_command {
 	u32			opcode;
@@ -151,6 +161,7 @@ extern int mmc_wait_for_app_cmd(struct mmc_host *, struct mmc_card *,
 extern void mmc_start_bkops(struct mmc_card *card, bool from_exception);
 extern int __mmc_switch(struct mmc_card *, u8, u8, u8, unsigned int, bool);
 extern int mmc_switch(struct mmc_card *, u8, u8, u8, unsigned int);
+extern int mmc_send_status(struct mmc_card *card, u32 *status);
 extern int mmc_send_ext_csd(struct mmc_card *card, u8 *ext_csd);
 
 #define MMC_ERASE_ARG		0x00000000
@@ -191,7 +202,12 @@ extern int mmc_try_claim_host(struct mmc_host *host);
 extern int mmc_flush_cache(struct mmc_card *);
 
 extern int mmc_detect_card_removed(struct mmc_host *host);
-
+#ifdef CONFIG_MTK_EMMC_CACHE
+extern void mmc_start_flush(struct mmc_card *card);
+extern int mmc_stop_flush(struct mmc_card *card);
+extern void mmc_start_delayed_flush(struct mmc_card *card);
+extern void mmc_start_idle_time_flush(struct work_struct *work);
+#endif
 /**
  *	mmc_claim_host - exclusively claim a host
  *	@host: mmc host to claim

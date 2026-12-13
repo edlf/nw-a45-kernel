@@ -1,4 +1,10 @@
 /*
+* Copyright (C) 2015 MediaTek Inc.
+* Modification based on code covered by the below mentioned copyright
+* and/or permission notice(s).
+*/
+
+/*
  * net/core/fib_rules.c		Generic Routing Rules
  *
  *	This program is free software; you can redistribute it and/or

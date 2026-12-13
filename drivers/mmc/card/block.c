@@ -1,8 +1,12 @@
 /*
+ * Copyright 2016,2017 Sony Corporation
+ */
+/*
  * Block driver for media (i.e., flash cards)
  *
  * Copyright 2002 Hewlett-Packard Company
  * Copyright 2005-2008 Pierre Ossman
+ * Copyright (C) 2017 MediaTek Inc.
  *
  * Use consistent with the GNU GPL is permitted,
  * provided that this copyright notice is
@@ -17,6 +21,12 @@
  * Author:  Andrew Christian
  *          28 May 2002
  */
+
+/*
+ * ChangeLog:
+ *   2015 changed by Sony Corporation
+ */
+
 #include <linux/moduleparam.h>
 #include <linux/module.h>
 #include <linux/init.h>
@@ -35,15 +45,39 @@
 #include <linux/capability.h>
 #include <linux/compat.h>
 
+#define CREATE_TRACE_POINTS
+#include <trace/events/mmc.h>
+
 #include <linux/mmc/ioctl.h>
 #include <linux/mmc/card.h>
 #include <linux/mmc/host.h>
 #include <linux/mmc/mmc.h>
 #include <linux/mmc/sd.h>
+#include <linux/mmc/ffu.h>
 
 #include <asm/uaccess.h>
 
 #include "queue.h"
+
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+#include "../core/mmc_ops.h"
+#endif
+#include <linux/xlog.h>
+#include <asm/div64.h>
+#include <linux/vmalloc.h>
+
+#include <linux/mmc/sd_misc.h>
+
+#define MET_USER_EVENT_SUPPORT
+#include <linux/met_drv.h>
+
+#define FEATURE_STORAGE_PERF_INDEX
+//enable storage log in user load
+#if 0
+#ifdef USER_BUILD_KERNEL
+#undef FEATURE_STORAGE_PERF_INDEX
+#endif
+#endif
 
 MODULE_ALIAS("mmc:block");
 #ifdef MODULE_PARAM_PREFIX
@@ -133,6 +167,404 @@ static inline int mmc_blk_part_switch(struct mmc_card *card,
 				      struct mmc_blk_data *md);
 static int get_card_status(struct mmc_card *card, u32 *status, int retries);
 
+#ifndef CONFIG_MTK_FPGA
+#include <linux/met_ftrace_bio.h>
+#endif
+
+char mmc_get_rw_type(u32 opcode)
+{
+	switch (opcode)
+	{
+	case MMC_READ_SINGLE_BLOCK:
+	case MMC_READ_MULTIPLE_BLOCK:
+		return 'R';
+	case MMC_WRITE_BLOCK:
+	case MMC_WRITE_MULTIPLE_BLOCK:
+		return 'W';
+	default:
+		// Unknown opcode!!!
+		return 'X';
+	}
+}
+
+inline int check_met_mmc_async_req_legal(struct mmc_host *host, struct mmc_async_req *areq)
+{
+	int is_legal = 0;
+
+	if (!((host == NULL) || (areq == NULL) || (areq->mrq == NULL)
+		|| (areq->mrq->cmd == NULL) || (areq->mrq->data == NULL)
+		|| (host->card == NULL))) {
+		is_legal = 1;
+	}
+
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	if ((is_legal == 1) && (host->card_num == 2) && (host->card2 == NULL)) {
+		is_legal = 0;
+	}
+#endif
+	return is_legal;
+}
+
+inline int check_met_mmc_blk_data_legal(struct mmc_blk_data *md)
+{
+	int is_legal = 0;
+
+	if (!((md == NULL) || (md->disk == NULL))) {
+		is_legal = 1;
+	}
+
+	return is_legal;
+}
+
+inline int check_met_mmc_req_legal(struct mmc_host *host, struct mmc_request *req)
+{
+	int is_legal = 0;
+
+	if (!((host == NULL) || (req == NULL) || (req->cmd == NULL)
+		|| (req->data == NULL) || (host->card == NULL))) {
+		is_legal = 1;
+	}
+
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	if ((is_legal == 1) && (host->card_num == 2) && (host->card2 == NULL)) {
+		is_legal = 0;
+	}
+#endif
+	return is_legal;
+}
+
+void met_mmc_insert(struct mmc_host *host, struct mmc_async_req *areq)
+{
+	struct mmc_blk_data *md;
+	char type;
+
+	if (!check_met_mmc_async_req_legal(host, areq))
+		return;
+
+	md = mmc_get_drvdata(host->card);
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	if ((host->card_num == 2) && (host->card2) && (host->select == (host->card2->rca << 16)))
+		md = mmc_get_drvdata(host->card2);
+#endif
+	if (!check_met_mmc_blk_data_legal(md))
+		return;
+
+	type = mmc_get_rw_type(areq->mrq->cmd->opcode);
+	if (type == 'X')
+		return;
+
+#ifndef CONFIG_MTK_FPGA
+	MET_FTRACE_PRINTK(met_mmc_insert, md, areq, type);
+#endif
+}
+
+void met_mmc_dma_map(struct mmc_host *host, struct mmc_async_req *areq)
+{
+	struct mmc_blk_data *md;
+	char type;
+
+	if (!check_met_mmc_async_req_legal(host, areq))
+		return;
+
+	md = mmc_get_drvdata(host->card);
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	if ((host->card_num == 2) && (host->select == (host->card2->rca << 16)))
+		md = mmc_get_drvdata(host->card2);
+#endif
+	if (!check_met_mmc_blk_data_legal(md))
+		return;
+
+	type = mmc_get_rw_type(areq->mrq->cmd->opcode);
+	if (type == 'X')
+		return;
+#ifndef CONFIG_MTK_FPGA
+	MET_FTRACE_PRINTK(met_mmc_dma_map, md, areq, type);
+#endif
+}
+
+//void met_mmc_issue(struct mmc_host *host, struct mmc_async_req *areq)
+//{
+//	struct mmc_blk_data *md;
+//	char type;
+//
+//	if (!check_met_mmc_async_req_legal(host, areq))
+//		return;
+//
+//	md = mmc_get_drvdata(host->card);
+//
+//	type = mmc_get_rw_type(areq->mrq->cmd->opcode);
+//	if (type == 'X')
+//		return;
+//
+//	MET_FTRACE_PRINTK(met_mmc_issue, md, areq, type);
+//}
+
+void met_mmc_issue(struct mmc_host *host, struct mmc_request *req)
+{
+	struct mmc_blk_data *md;
+	char type;
+
+	if (!check_met_mmc_req_legal(host, req))
+		return;
+
+	md = mmc_get_drvdata(host->card);
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	if ((host->card_num == 2) && (host->select == (host->card2->rca << 16)))
+		md = mmc_get_drvdata(host->card2);
+#endif
+	if (!check_met_mmc_blk_data_legal(md))
+		return;
+
+	type = mmc_get_rw_type(req->cmd->opcode);
+	if (type == 'X')
+		return;
+#ifndef CONFIG_MTK_FPGA
+	MET_FTRACE_PRINTK(met_mmc_issue, md, req, type);
+#endif
+}
+
+void met_mmc_send_cmd(struct mmc_host *host, struct mmc_command *cmd)
+{
+	struct mmc_blk_data *md = mmc_get_drvdata(host->card);
+	char type;
+
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	if ((host->card_num == 2) && (host->select == (host->card2->rca << 16)))
+		md = mmc_get_drvdata(host->card2);
+#endif
+	type = mmc_get_rw_type(cmd->opcode);
+	if (type == 'X')
+		return;
+
+	trace_printk("%d,%d %c %d + %d [%s]\n",
+			md->disk->major, md->disk->first_minor, type,
+			cmd->arg, cmd->data->blocks,
+			current->comm);
+}
+
+void met_mmc_xfr_done(struct mmc_host *host, struct mmc_command *cmd)
+{
+    struct mmc_blk_data *md=mmc_get_drvdata(host->card);
+	char type;
+
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	if ((host->card_num == 2) && (host->select == (host->card2->rca << 16)))
+		md = mmc_get_drvdata(host->card2);
+#endif
+	type = mmc_get_rw_type(cmd->opcode);
+	if (type == 'X')
+		return;
+
+	trace_printk("%d,%d %c %d + %d [%s]\n",
+			md->disk->major, md->disk->first_minor, type,
+			cmd->arg, cmd->data->blocks,
+			current->comm);
+}
+
+void met_mmc_wait_xfr(struct mmc_host *host, struct mmc_async_req *areq)
+{
+	struct mmc_blk_data *md = mmc_get_drvdata(host->card);
+	char type;
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	if ((host->card_num == 2) && (host->select == (host->card2->rca << 16)))
+		md = mmc_get_drvdata(host->card2);
+#endif
+
+	type = mmc_get_rw_type(areq->mrq->cmd->opcode);
+	if (type == 'X')
+		return;
+
+	trace_printk("%d,%d %c %d + %d [%s]\n",
+			md->disk->major, md->disk->first_minor, type,
+			areq->mrq->cmd->arg, areq->mrq->data->blocks,
+			current->comm);
+
+}
+
+void met_mmc_tuning_start(struct mmc_host *host, struct mmc_command *cmd)
+{
+	struct mmc_blk_data *md = mmc_get_drvdata(host->card);
+	char type;
+
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	if ((host->card_num == 2) && (host->select == (host->card2->rca << 16)))
+		md = mmc_get_drvdata(host->card2);
+#endif
+	type = mmc_get_rw_type(cmd->opcode);
+	if (type == 'X')
+		return;
+
+	trace_printk("%d,%d %c %d + %d [%s]\n",
+			md->disk->major, md->disk->first_minor, type,
+			cmd->arg, cmd->data->blocks,
+			current->comm);
+}
+
+void met_mmc_tuning_end(struct mmc_host *host, struct mmc_command *cmd)
+{
+	struct mmc_blk_data *md = mmc_get_drvdata(host->card);
+	char type;
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	if ((host->card_num == 2) && (host->select == (host->card2->rca << 16)))
+		md = mmc_get_drvdata(host->card2);
+#endif
+
+	type = mmc_get_rw_type(cmd->opcode);
+	if (type == 'X')
+		return;
+
+	trace_printk("%d,%d %c %d + %d [%s]\n",
+			md->disk->major, md->disk->first_minor, type,
+			cmd->arg, cmd->data->blocks,
+			current->comm);
+}
+
+void met_mmc_complete(struct mmc_host *host, struct mmc_async_req *areq)
+{
+	struct mmc_blk_data *md;
+	char type;
+
+	if (!check_met_mmc_async_req_legal(host, areq))
+		return;
+
+	md = mmc_get_drvdata(host->card);
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	if ((host->card_num == 2) && (host->select == (host->card2->rca << 16)))
+		md = mmc_get_drvdata(host->card2);
+#endif
+	if (!check_met_mmc_blk_data_legal(md))
+		return;
+
+	type = mmc_get_rw_type(areq->mrq->cmd->opcode);
+	if (type == 'X')
+		return;
+#ifndef CONFIG_MTK_FPGA
+	MET_FTRACE_PRINTK(met_mmc_complete, md, areq, type);
+#endif
+}
+
+void met_mmc_dma_unmap_start(struct mmc_host *host, struct mmc_async_req *areq)
+{
+	struct mmc_blk_data *md;
+	char type;
+
+	if (!check_met_mmc_async_req_legal(host, areq))
+		return;
+
+	md = mmc_get_drvdata(host->card);
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	if ((host->card_num == 2) && (host->select == (host->card2->rca << 16)))
+		md = mmc_get_drvdata(host->card2);
+#endif
+	if (!check_met_mmc_blk_data_legal(md))
+		return;
+
+	type = mmc_get_rw_type(areq->mrq->cmd->opcode);
+	if (type == 'X')
+		return;
+#ifndef CONFIG_MTK_FPGA
+	MET_FTRACE_PRINTK(met_mmc_dma_unmap_start, md, areq, type);
+#endif
+}
+
+void met_mmc_dma_unmap_stop(struct mmc_host *host, struct mmc_async_req *areq)
+{
+	struct mmc_blk_data *md;
+	char type;
+
+	if (!check_met_mmc_async_req_legal(host, areq))
+		return;
+
+	md = mmc_get_drvdata(host->card);
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	if ((host->card_num == 2) && (host->select == (host->card2->rca << 16)))
+		md = mmc_get_drvdata(host->card2);
+#endif
+	if (!check_met_mmc_blk_data_legal(md))
+		return;
+
+	type = mmc_get_rw_type(areq->mrq->cmd->opcode);
+	if (type == 'X')
+		return;
+#ifndef CONFIG_MTK_FPGA
+	MET_FTRACE_PRINTK(met_mmc_dma_unmap_stop, md, areq, type);
+#endif
+}
+
+void met_mmc_continue_req_end(struct mmc_host *host, struct mmc_async_req *areq)
+{
+	struct mmc_blk_data *md;
+	char type;
+
+	if (!check_met_mmc_async_req_legal(host, areq))
+		return;
+
+	md = mmc_get_drvdata(host->card);
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	if ((host->card_num == 2) && (host->select == (host->card2->rca << 16)))
+		md = mmc_get_drvdata(host->card2);
+#endif
+	if (!check_met_mmc_blk_data_legal(md))
+		return;
+
+	type = mmc_get_rw_type(areq->mrq->cmd->opcode);
+	if (type == 'X')
+		return;
+#ifndef CONFIG_MTK_FPGA
+	MET_FTRACE_PRINTK(met_mmc_continue_req_end, md, areq, type);
+#endif
+}
+
+void met_mmc_dma_stop(struct mmc_host *host, u32 lba, unsigned int len, u32 opcode, unsigned int bd_num)
+{
+	struct mmc_blk_data *md;
+	char type;
+
+	if ((host == NULL) || (host->card == NULL))
+		return;
+
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	if ((host->card_num == 2) && (host->card2 == NULL))
+		return;
+#endif
+	md = mmc_get_drvdata(host->card);
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	if ((host->card_num == 2) && (host->select == (host->card2->rca << 16)))
+		md = mmc_get_drvdata(host->card2);
+#endif
+	if (!check_met_mmc_blk_data_legal(md))
+		return;
+
+	type = mmc_get_rw_type(opcode);
+	if (type == 'X')
+		return;
+#ifndef CONFIG_MTK_FPGA
+	MET_FTRACE_PRINTK(met_mmc_dma_stop, md, lba, len, type, bd_num);
+#endif
+}
+
+//void met_mmc_end(struct mmc_host *host, struct mmc_async_req *areq)
+//{
+//	struct mmc_blk_data *md;
+//	char type;
+//
+//	if (areq && areq->mrq && host && host->card) {
+//    	type = mmc_get_rw_type(areq->mrq->cmd->opcode);
+//    	if (type == 'X')
+//    		return;
+//
+//    	md = mmc_get_drvdata(host->card);
+//
+//    	if (areq && areq->mrq)
+//    	{
+//    		trace_printk("%d,%d %c %d + %d [%s]\n",
+//    				md->disk->major, md->disk->first_minor, type,
+//    				areq->mrq->cmd->arg, areq->mrq->data->blocks,
+//    				current->comm);
+//    	}
+//    }
+//}
+
 static inline void mmc_blk_clear_packed(struct mmc_queue_req *mqrq)
 {
 	struct mmc_packed *packed = mqrq->packed;
@@ -163,11 +595,7 @@ static struct mmc_blk_data *mmc_blk_get(struct gendisk *disk)
 
 static inline int mmc_get_devidx(struct gendisk *disk)
 {
-	int devmaj = MAJOR(disk_devt(disk));
-	int devidx = MINOR(disk_devt(disk)) / perdev_minors;
-
-	if (!devmaj)
-		devidx = disk->first_minor / perdev_minors;
+	int devidx = disk->first_minor / perdev_minors;
 	return devidx;
 }
 
@@ -179,7 +607,7 @@ static void mmc_blk_put(struct mmc_blk_data *md)
 		int devidx = mmc_get_devidx(md->disk);
 		blk_cleanup_queue(md->queue.queue);
 
-		__clear_bit(devidx, dev_use);
+		clear_bit(devidx, dev_use);
 
 		put_disk(md->disk);
 		kfree(md);
@@ -492,7 +920,18 @@ static int mmc_blk_ioctl_cmd(struct block_device *bdev,
 	mrq.cmd = &cmd;
 
 	mmc_claim_host(card->host);
+#ifdef CONFIG_MMC_FFU
+	if (cmd.opcode == MMC_FFU_DOWNLOAD_OP) {
+		err = mmc_ffu_download(card, &cmd , idata->buf,
+				idata->buf_bytes);
+		goto cmd_rel_host;
+	}
 
+	if (cmd.opcode == MMC_FFU_INSTALL_OP) {
+		err = mmc_ffu_install(card);
+		goto cmd_rel_host;
+	}
+#endif
 	err = mmc_blk_part_switch(card, md);
 	if (err)
 		goto cmd_rel_host;
@@ -679,6 +1118,12 @@ static u32 mmc_sd_num_wr_blocks(struct mmc_card *card)
 	return result;
 }
 
+u32 __mmc_sd_num_wr_blocks(struct mmc_card *card)
+{
+	return mmc_sd_num_wr_blocks(card);
+}
+EXPORT_SYMBOL(__mmc_sd_num_wr_blocks);
+
 static int send_stop(struct mmc_card *card, u32 *status)
 {
 	struct mmc_command cmd = {0};
@@ -728,24 +1173,28 @@ static int mmc_blk_cmd_error(struct request *req, const char *name, int error,
 			req->rq_disk->disk_name, "timed out", name, status);
 
 		/* If the status cmd initially failed, retry the r/w cmd */
-		if (!status_valid)
+		if (!status_valid) {
+			pr_err("%s: status not valid, retrying timeout\n", req->rq_disk->disk_name);
 			return ERR_RETRY;
-
+		}
 		/*
 		 * If it was a r/w cmd crc error, or illegal command
 		 * (eg, issued in wrong state) then retry - we should
 		 * have corrected the state problem above.
 		 */
-		if (status & (R1_COM_CRC_ERROR | R1_ILLEGAL_COMMAND))
+		if (status & (R1_COM_CRC_ERROR | R1_ILLEGAL_COMMAND)) {
+			pr_err("%s: command error, retrying timeout\n", req->rq_disk->disk_name);
 			return ERR_RETRY;
+		}
 
 		/* Otherwise abort the command */
+		pr_err("%s: not retrying timeout\n", req->rq_disk->disk_name);
 		return ERR_ABORT;
 
 	default:
 		/* We don't understand the error code the driver gave us */
 		pr_err("%s: unknown error %d sending read/write command, card status %#x\n",
-		       req->rq_disk->disk_name, error, status);
+			req->rq_disk->disk_name, error, status);
 		return ERR_ABORT;
 	}
 }
@@ -790,7 +1239,7 @@ static int mmc_blk_cmd_recovery(struct mmc_card *card, struct request *req,
 
 		prev_cmd_status_valid = false;
 		pr_err("%s: error %d sending status command, %sing\n",
-		       req->rq_disk->disk_name, err, retry ? "retry" : "abort");
+			req->rq_disk->disk_name, err, retry ? "retry" : "abort");
 	}
 
 	/* We couldn't get a response from the card.  Give up. */
@@ -826,7 +1275,7 @@ static int mmc_blk_cmd_recovery(struct mmc_card *card, struct request *req,
 		err = send_stop(card, &stop_status);
 		if (err)
 			pr_err("%s: error %d sending stop command\n",
-			       req->rq_disk->disk_name, err);
+				req->rq_disk->disk_name, err);
 
 		/*
 		 * If the stop cmd also timed out, the card is probably
@@ -887,11 +1336,20 @@ static int mmc_blk_reset(struct mmc_blk_data *md, struct mmc_host *host,
 	err = mmc_hw_reset(host);
 	/* Ensure we switch back to the correct partition */
 	if (err != -EOPNOTSUPP) {
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+		struct mmc_card *card = md->queue.card;
+		struct mmc_blk_data *main_md = mmc_get_drvdata(card);
+#else
 		struct mmc_blk_data *main_md = mmc_get_drvdata(host->card);
+#endif
 		int part_err;
 
 		main_md->part_curr = main_md->part_type;
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+		part_err = mmc_blk_part_switch(card, md);
+#else
 		part_err = mmc_blk_part_switch(host->card, md);
+#endif
 		if (part_err) {
 			/*
 			 * We have failed to get back into the correct
@@ -907,6 +1365,504 @@ static inline void mmc_blk_reset_success(struct mmc_blk_data *md, int type)
 {
 	md->reset_done &= ~type;
 }
+
+#ifdef CONFIG_ICX_MMC_TEST
+
+#include <linux/delay.h>
+#include "../../misc/mediatek/mmc-host/mt8590/mt_sd.h"
+
+#define ICX_MMC_READ  1
+#define ICX_MMC_WRITE 0
+
+static struct mmc_card *loader_part_chip_card = NULL;
+
+static int icx_mmc_read_write_core(
+	struct mmc_card    *card,
+	int                is_read,
+	sector_t           start_sector,
+	struct scatterlist *buf_sg,
+	int                buf_sg_len,
+	int                size 
+)
+{
+	struct mmc_blk_request brq;
+
+	if (size < 512)
+		return -EINVAL;
+	
+	memset(&brq, 0, sizeof(struct mmc_blk_request));
+	brq.mrq.cmd  = &brq.cmd;
+	brq.mrq.data = &brq.data;
+
+	brq.cmd.arg  = start_sector;
+	if (!mmc_card_blockaddr(card)) {
+		brq.cmd.arg <<= 9;
+	}
+	brq.cmd.flags   = MMC_RSP_SPI_R1 | MMC_RSP_R1 | MMC_CMD_ADTC;
+
+	brq.data.blksz  = 512;
+
+	brq.stop.opcode = MMC_STOP_TRANSMISSION;
+	brq.stop.arg    = 0;
+	brq.stop.flags  = MMC_RSP_SPI_R1B | MMC_RSP_R1B | MMC_CMD_AC;
+
+	brq.data.blocks = size >> 9;
+
+	{
+		u32 readcmd, writecmd;
+
+		if (brq.data.blocks > 1) {
+			brq.mrq.stop   = &brq.stop;
+			readcmd        = MMC_READ_MULTIPLE_BLOCK;
+			writecmd       = MMC_WRITE_MULTIPLE_BLOCK;
+		}
+		else {
+			brq.mrq.stop = NULL;
+			readcmd      = MMC_READ_SINGLE_BLOCK;
+			writecmd     = MMC_WRITE_BLOCK;
+		}
+
+		if (is_read) {
+			brq.cmd.opcode = readcmd;
+			brq.data.flags |= MMC_DATA_READ;
+		}
+		else {
+			brq.cmd.opcode = writecmd;
+			brq.data.flags |= MMC_DATA_WRITE;
+		}
+	}
+
+	mmc_set_data_timeout(&brq.data, card);
+
+	brq.data.sg     = buf_sg;
+	brq.data.sg_len = buf_sg_len;
+
+	if (brq.data.sg_len < 1) {
+		mmc_release_host(card->host);
+		return -EINVAL;
+	}
+
+	mmc_wait_for_req(card->host, &brq.mrq);
+
+	return (brq.cmd.error || brq.data.error) ? -1 : 0;
+}
+
+#define maximum(_a,_b) ((_a) > (_b) ? (_a) : (_b))
+#define minimum(_a,_b) ((_a) < (_b) ? (_a) : (_b))
+#define btos(_a) ((_a)>>9)
+#define stob(_a) ((_a)<<9)
+
+#define ICX_MMC_TEST_HEAD_SECTOR 529664			/* 0x81500 32KB Baundary */
+/* #define ICX_MMC_TEST_HEAD_SECTOR 532480 */	/* 0x82000  4MB Baundary */
+
+#define ICX_MMC_RESUME_TIME_TEST_COUNT    10
+#define ICX_MMC_PERFORMANCE_TEST_COUNT  2048
+
+#define KERN_TEST KERN_ERR
+
+static const int test_param[] = {
+	    512,
+	   1024,
+	   2048,
+	   4096,
+	   8192,
+	  16384,
+	  32768,
+	  65536,
+	 131072,
+	 262144,
+	 524288,
+	1048576,
+	2097152,
+	4194304,
+};
+
+static const int test_param_count = sizeof(test_param)/sizeof(int);
+
+static int icx_mmc_resume_time_test(void)
+{
+	struct scatterlist sg[1];
+	struct timeval pre; 
+	struct timeval post;
+	char * buf; 
+	int log[ICX_MMC_RESUME_TIME_TEST_COUNT];
+	int total_noi;
+	int total_int;
+	int total_int2;
+	int rv;
+	int n;
+
+	printk(KERN_TEST "eMMC auto resume time test -------------------------------------------\n");
+	printk(KERN_TEST " \n");
+
+	buf = kmalloc(512, GFP_KERNEL);
+	if (buf == NULL) {
+		printk(KERN_ERR "%s(): kmalloc() error\n",__FUNCTION__);
+		return(-1);
+	}
+
+	sg_set_page(&sg[0], virt_to_page(buf), 512, offset_in_page(buf));
+
+	/* dummy read */
+	rv = icx_mmc_read_write_core(
+			loader_part_chip_card,
+			ICX_MMC_READ,
+			ICX_MMC_TEST_HEAD_SECTOR - 1,
+			sg, /* sg list  */
+			1,  /* sg count */
+			512 /* size     */
+	);
+	if (rv) {
+		printk(KERN_ERR "%s(): icx_mmc_read_write_core() error\n", __FUNCTION__);
+		kfree(buf);
+		return(-1);
+	}
+
+	/**************************************************************/
+
+	printk(KERN_TEST "  executing no interval read test ...\n");
+
+	for (n = 0; n < ICX_MMC_RESUME_TIME_TEST_COUNT; n++){
+		
+		do_gettimeofday(&pre);
+
+		rv = icx_mmc_read_write_core(
+				loader_part_chip_card,
+				ICX_MMC_READ,
+				ICX_MMC_TEST_HEAD_SECTOR + n,
+				sg, /* sg list  */
+				1,  /* sg count */
+				512 /* size     */
+		);
+
+		do_gettimeofday(&post);
+
+		if (rv) {
+			printk(KERN_ERR "%s(): icx_mmc_read_write_core() error\n", __FUNCTION__);
+			kfree(buf);
+			return(-1);
+		}
+
+		log[n] = (post.tv_sec*1000000+post.tv_usec) - (pre.tv_sec*1000000+pre.tv_usec);
+	}
+
+	total_noi = 0;
+	for (n = 0; n < ICX_MMC_RESUME_TIME_TEST_COUNT; n++) {
+		total_noi = total_noi + log[n];
+		printk(KERN_TEST "    %02d: %8d [us]\n", n + 1, log[n]);
+	}
+	printk(KERN_TEST "  total time= %d [us]\n", total_noi);
+	printk(KERN_TEST " \n");
+
+	/**************************************************************/
+
+	printk(KERN_TEST "  executing interval read test ... (interval=10ms)\n");
+
+	/* dummy read */
+	rv = icx_mmc_read_write_core(
+			loader_part_chip_card,
+			ICX_MMC_READ,
+			ICX_MMC_TEST_HEAD_SECTOR - 1, 
+			sg, /* sg list  */
+			1,  /* sg count */
+			512 /* size     */
+	);   
+	if (rv) {
+		printk(KERN_ERR "%s(): icx_mmc_read_write_core() error\n", __FUNCTION__);
+		kfree(buf);
+		return(-1);
+	}
+
+	for (n = 0; n < ICX_MMC_RESUME_TIME_TEST_COUNT; n++) {
+		
+		msleep(10);
+
+		do_gettimeofday(&pre);
+
+		rv = icx_mmc_read_write_core(
+				loader_part_chip_card,
+				ICX_MMC_READ,
+				ICX_MMC_TEST_HEAD_SECTOR + n,
+				sg, /* sg list  */
+				1,  /* sg count */
+				512 /* size     */
+		);
+		
+		do_gettimeofday(&post);
+
+		if (rv) {
+			printk(KERN_ERR "%s(): icx_mmc_read_write_core() error\n", __FUNCTION__);
+			kfree(buf);
+			return(-1);
+		}
+
+		log[n] = (post.tv_sec*1000000+post.tv_usec) - (pre.tv_sec*1000000+pre.tv_usec);
+	}
+
+	total_int = 0;
+	for (n = 0; n < ICX_MMC_RESUME_TIME_TEST_COUNT; n++) {
+		total_int = total_int + log[n];
+		printk(KERN_TEST "    %02d: %8d [us]\n", n + 1, log[n]);
+	}
+	printk(KERN_TEST "  total time= %d [us]\n", total_int);
+	printk(KERN_TEST " \n");
+
+	/**************************************************************/
+
+	printk(KERN_TEST "  executing interval read test ... (interval=2s)\n");
+
+	/* dummy read */
+	rv = icx_mmc_read_write_core(
+			loader_part_chip_card,
+			ICX_MMC_READ,
+			ICX_MMC_TEST_HEAD_SECTOR - 1,
+			sg, /* sg list  */
+			1,  /* sg count */
+			512 /* size     */
+	);
+	if (rv) {
+		printk(KERN_ERR "%s(): icx_mmc_read_write_core() error\n", __FUNCTION__);
+		kfree(buf);
+		return(-1);
+	}
+
+	for (n = 0; n < ICX_MMC_RESUME_TIME_TEST_COUNT; n++) {
+		
+		msleep(2000);
+
+		do_gettimeofday(&pre);
+
+		rv = icx_mmc_read_write_core(
+				loader_part_chip_card,
+				ICX_MMC_READ,
+				ICX_MMC_TEST_HEAD_SECTOR + n,
+				sg, /* sg list  */
+				1,  /* sg count */
+				512 /* size     */
+		);
+
+		do_gettimeofday(&post);
+
+		if (rv) {
+			printk(KERN_ERR "%s(): icx_mmc_read_write_core() error\n", __FUNCTION__);
+			kfree(buf);
+			return(-1);
+		}
+
+		log[n] = (post.tv_sec*1000000+post.tv_usec) - (pre.tv_sec*1000000+pre.tv_usec);
+	}
+
+	total_int2 = 0;
+	for (n = 0; n < ICX_MMC_RESUME_TIME_TEST_COUNT; n++) {
+		total_int2 = total_int2 + log[n];
+		printk(KERN_TEST "    %02d: %8d [us]\n", n + 1, log[n]);
+	}    
+	printk(KERN_TEST "  total time= %d [us]\n", total_int2);
+	printk(KERN_TEST " \n");
+
+	/**************************************************************/
+
+	printk(
+		KERN_TEST
+		"auto sleep resume delay (10ms) = %d [us]\n",
+		(total_int-total_noi)/ICX_MMC_RESUME_TIME_TEST_COUNT
+	);   
+	printk(
+		KERN_TEST
+		"auto sleep resume delay (2s)   = %d [us]\n",
+		(total_int2-total_noi)/ICX_MMC_RESUME_TIME_TEST_COUNT
+	);
+	printk(KERN_TEST " \n");
+
+	kfree(buf);
+
+	return(0);
+}
+
+#define ADMA_MAX_TRANSFER_SIZE  0x10000
+static struct scatterlist sg_perf[64];
+
+static int icx_mmc_performance_test(void)
+{
+	struct timeval pre; 
+	struct timeval post;
+	char * buf; 
+	int chip_sectors;
+	int count;
+	int rv;
+	int p;
+	int n;
+    int sg_count;
+    int time_diff;
+    unsigned int mbps_upper;
+    unsigned int mbps_lower;
+
+	printk(KERN_TEST "eMMC performance test ------------------------------------------------\n");
+	printk(KERN_TEST " \n");
+
+	chip_sectors = loader_part_chip_card->ext_csd.sectors;
+	if (chip_sectors == 0)
+		chip_sectors = loader_part_chip_card->csd.capacity << (loader_part_chip_card->csd.read_blkbits - 9);
+	
+	buf = kmalloc(test_param[test_param_count-1], GFP_KERNEL);
+	if (buf == NULL) {
+		printk(KERN_ERR "%s(): kmalloc() error\n", __FUNCTION__);
+		return(-1);
+	}
+
+	/**************************************************************/
+
+	printk(KERN_TEST "  executing the read test ...\n");
+
+	printk(KERN_TEST "    test size [byte], test count, time [us], bit rate[Mbps]\n");
+
+	for (p=0; p<test_param_count && btos(test_param[p])<=MAX_BD_NUM; p++) {
+		
+		count = minimum(
+			ICX_MMC_PERFORMANCE_TEST_COUNT,
+			(chip_sectors-ICX_MMC_TEST_HEAD_SECTOR)/btos(test_param[p])
+		);
+
+        sg_count = test_param[p] / ADMA_MAX_TRANSFER_SIZE;
+        if(test_param[p] % ADMA_MAX_TRANSFER_SIZE) sg_count++;
+
+		for (n=0; n<sg_count; n++) {
+		    sg_perf[n].length = minimum(ADMA_MAX_TRANSFER_SIZE, test_param[p]);
+        	sg_set_page(&sg_perf[n], virt_to_page(buf + ADMA_MAX_TRANSFER_SIZE * n), minimum(ADMA_MAX_TRANSFER_SIZE, test_param[p]), offset_in_page(buf + ADMA_MAX_TRANSFER_SIZE * n));
+        }
+
+		do_gettimeofday(&pre);
+
+		for (n=0; n<count; n++) {
+			
+			rv = icx_mmc_read_write_core(
+					loader_part_chip_card,
+					ICX_MMC_READ,
+					ICX_MMC_TEST_HEAD_SECTOR + btos(test_param[p])*n,
+					sg_perf,
+					sg_count,
+					test_param[p]
+			);
+			if (rv) {
+				printk(KERN_ERR "%s(): icx_mmc_read_write_core() error\n", __FUNCTION__);
+				kfree(buf);
+				return(-1);
+			}
+		}
+
+		do_gettimeofday(&post);
+
+        time_diff = (int)(((post.tv_sec*1000000+post.tv_usec) - (pre.tv_sec*1000000+pre.tv_usec))/count);
+        mbps_upper = test_param[p] * 8 / time_diff;
+        mbps_lower = (test_param[p] * 8 - mbps_upper * time_diff) * 1000 / time_diff;
+
+		printk(
+			KERN_TEST
+			"             %7d,       %4d,  %8d,     %3d.%03d\n",
+			test_param[p],
+			count,
+			time_diff,
+            mbps_upper,
+            mbps_lower
+		);
+	}
+
+	printk(KERN_TEST " \n");
+
+	/**************************************************************/
+
+	printk(KERN_TEST "  executing the write test ...\n");
+	
+	printk(KERN_TEST "    test size [byte], test count, time [us], bit rate[Mbps]\n");
+
+	for(p=0; p<test_param_count && (test_param[p]>>9)<=MAX_BD_NUM; p++){
+
+		count = minimum(
+			ICX_MMC_PERFORMANCE_TEST_COUNT,
+			(chip_sectors-ICX_MMC_TEST_HEAD_SECTOR)/btos(test_param[p])
+		);
+
+        sg_count = test_param[p] / ADMA_MAX_TRANSFER_SIZE;
+        if(test_param[p] % ADMA_MAX_TRANSFER_SIZE) sg_count++;
+
+		for (n=0; n<sg_count; n++) {
+		    sg_perf[n].length = minimum(ADMA_MAX_TRANSFER_SIZE, test_param[p]);
+        	sg_set_page(&sg_perf[n], virt_to_page(buf + ADMA_MAX_TRANSFER_SIZE * n), minimum(ADMA_MAX_TRANSFER_SIZE, test_param[p]), offset_in_page(buf + ADMA_MAX_TRANSFER_SIZE * n));
+        }
+
+		do_gettimeofday(&pre);
+
+		for(n=0; n<count; n++) {
+
+			rv = icx_mmc_read_write_core(
+					loader_part_chip_card,
+					ICX_MMC_WRITE,
+					ICX_MMC_TEST_HEAD_SECTOR + btos(test_param[p])*n,
+					sg_perf,
+					sg_count,
+					test_param[p]
+			);
+			if (rv) {
+				printk(KERN_ERR "%s(): icx_mmc_read_write_core() error\n", __FUNCTION__);
+				kfree(buf);
+				return(-1);
+			}
+		}
+
+		do_gettimeofday(&post);
+
+        time_diff = (int)(((post.tv_sec*1000000+post.tv_usec) - (pre.tv_sec*1000000+pre.tv_usec))/count);
+        mbps_upper = test_param[p] * 8 / time_diff;
+        mbps_lower = (test_param[p] * 8 - mbps_upper * time_diff) * 1000 / time_diff;
+
+		printk(
+			KERN_TEST
+			"             %7d,       %4d,  %8d,     %3d.%03d\n",
+			test_param[p],
+			count,
+			time_diff,
+            mbps_upper,
+            mbps_lower
+		);
+	}
+
+	printk(KERN_TEST " \n");
+
+	/**************************************************************/
+
+	kfree(buf);
+
+	return(0);
+}
+
+static void icx_mmc_test(void)
+{
+	int rv = 0;
+
+	printk(KERN_TEST " \n");
+
+	mmc_claim_host(loader_part_chip_card->host);
+	mmc_select_card(loader_part_chip_card);
+
+	rv = icx_mmc_resume_time_test();
+	if (rv < 0) {
+		mmc_release_host(loader_part_chip_card->host);
+		while (1) {}
+	}
+
+	rv = icx_mmc_performance_test();
+	if (rv < 0) {
+		mmc_release_host(loader_part_chip_card->host);
+		while (1) {}
+	}
+
+	mmc_release_host(loader_part_chip_card->host);
+
+	printk(KERN_ERR "test finisihed\n");
+	while (1) {}
+}
+
+#endif /* CONFIG_ICX_MMC_TEST */
 
 static int mmc_blk_issue_discard_rq(struct mmc_queue *mq, struct request *req)
 {
@@ -1019,9 +1975,12 @@ retry:
 			goto out;
 	}
 
-	if (mmc_can_sanitize(card))
+	if (mmc_can_sanitize(card)) {
+		trace_mmc_blk_erase_start(EXT_CSD_SANITIZE_START, 0, 0);
 		err = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL,
 				 EXT_CSD_SANITIZE_START, 1, 0);
+		trace_mmc_blk_erase_end(EXT_CSD_SANITIZE_START, 0, 0);
+	}
 out_retry:
 	if (err && !mmc_blk_reset(md, card->host, type))
 		goto retry;
@@ -1231,7 +2190,7 @@ static int mmc_blk_packed_err_check(struct mmc_card *card,
 	err = get_card_status(card, &status, 0);
 	if (err) {
 		pr_err("%s: error %d sending status command\n",
-		       req->rq_disk->disk_name, err);
+			req->rq_disk->disk_name, err);
 		return MMC_BLK_ABORT;
 	}
 
@@ -1246,7 +2205,7 @@ static int mmc_blk_packed_err_check(struct mmc_card *card,
 		err = mmc_send_ext_csd(card, ext_csd);
 		if (err) {
 			pr_err("%s: error %d sending ext_csd\n",
-			       req->rq_disk->disk_name, err);
+				req->rq_disk->disk_name, err);
 			check = MMC_BLK_ABORT;
 			goto free;
 		}
@@ -1261,10 +2220,9 @@ static int mmc_blk_packed_err_check(struct mmc_card *card,
 				  ext_csd[EXT_CSD_PACKED_FAILURE_INDEX] - 1;
 				check = MMC_BLK_PARTIAL;
 			}
-			pr_err("%s: packed cmd failed, nr %u, sectors %u, "
-			       "failure index: %d\n",
-			       req->rq_disk->disk_name, packed->nr_entries,
-			       packed->blocks, packed->idx_failure);
+			pr_err("%s: packed cmd failed, nr %u, sectors %u, failure index: %d\n",
+				req->rq_disk->disk_name, packed->nr_entries,
+				packed->blocks, packed->idx_failure);
 		}
 free:
 		kfree(ext_csd);
@@ -1274,9 +2232,9 @@ free:
 }
 
 static void mmc_blk_rw_rq_prep(struct mmc_queue_req *mqrq,
-			       struct mmc_card *card,
-			       int disable_multi,
-			       struct mmc_queue *mq)
+				struct mmc_card *card,
+				int disable_multi,
+				struct mmc_queue *mq)
 {
 	u32 readcmd, writecmd;
 	struct mmc_blk_request *brq = &mqrq->brq;
@@ -1347,6 +2305,15 @@ static void mmc_blk_rw_rq_prep(struct mmc_queue_req *mqrq,
 		readcmd = MMC_READ_SINGLE_BLOCK;
 		writecmd = MMC_WRITE_BLOCK;
 	}
+#ifdef CONFIG_MTK_EMMC_CACHE
+	/* for non-cacheable system data,
+	* the implementation of reliable write / force prg write,
+	* must be applied with mutli write cmd
+	* */
+	if (mmc_card_mmc(card) && (card->ext_csd.cache_ctrl & 0x1)) {
+		writecmd = MMC_WRITE_MULTIPLE_BLOCK;
+	}
+#endif
 	if (rq_data_dir(req) == READ) {
 		brq->cmd.opcode = readcmd;
 		brq->data.flags |= MMC_DATA_READ;
@@ -1735,7 +2702,60 @@ static void mmc_blk_revert_packed_req(struct mmc_queue *mq,
 
 	mmc_blk_clear_packed(mq_rq);
 }
+#if defined(FEATURE_STORAGE_PERF_INDEX)
+#define PRT_TIME_PERIOD	500000000
+#define UP_LIMITS_4BYTE		4294967295UL	//((4*1024*1024*1024)-1)
+#define ID_CNT 10
+pid_t mmcqd[ID_CNT]={0};
+static unsigned long long mmcqd_tag_t1[ID_CNT]={0}, mmcqd_last_t2[ID_CNT]={0}, mmccid_tag_t1=0;
+static unsigned long long mmcqd_t_usage_wr[ID_CNT]={0}, mmcqd_t_usage_rd[ID_CNT]={0};
+static unsigned int mmcqd_rq_size_wr[ID_CNT]={0}, mmcqd_rq_size_rd[ID_CNT]={0};
+static unsigned int mmcqd_wr_offset_tag[ID_CNT]={0}, mmcqd_rd_offset_tag[ID_CNT]={0}, mmcqd_wr_offset[ID_CNT]={0}, mmcqd_rd_offset[ID_CNT]={0};
+static unsigned int mmcqd_wr_bit[ID_CNT]={0},mmcqd_wr_tract[ID_CNT]={0};
+static unsigned int mmcqd_rd_bit[ID_CNT]={0},mmcqd_rd_tract[ID_CNT]={0};
+static unsigned int mmcqd_wr_break[ID_CNT]={0}, mmcqd_rd_break[ID_CNT]={0};
+static unsigned int mmcqd_rq_count[ID_CNT]={0}, mmcqd_wr_rq_count[ID_CNT]={0}, mmcqd_rd_rq_count[ID_CNT]={0};
+extern u32 g_u32_cid[4];	
+#ifdef FEATURE_STORAGE_META_LOG
+int check_perdev_minors = CONFIG_MMC_BLOCK_MINORS;
+struct metadata_rwlogger metadata_logger[10] = {{{0}}};
+#endif
 
+unsigned int mmcqd_work_percent[ID_CNT]={0};
+unsigned int mmcqd_w_throughput[ID_CNT]={0};
+unsigned int mmcqd_r_throughput[ID_CNT]={0};
+unsigned int mmcqd_read_clear[ID_CNT]={0};
+
+static void g_var_clear(unsigned int idx)
+{
+				mmcqd_t_usage_wr[idx]=0;
+				mmcqd_t_usage_rd[idx]=0;
+				mmcqd_rq_size_wr[idx]=0;
+				mmcqd_rq_size_rd[idx]=0;
+				mmcqd_rq_count[idx]=0;
+				mmcqd_wr_offset[idx]=0;
+				mmcqd_rd_offset[idx]=0;				
+				mmcqd_wr_break[idx]=0;
+				mmcqd_rd_break[idx]=0;				
+				mmcqd_wr_tract[idx]=0; 
+				mmcqd_wr_bit[idx]=0; 
+				mmcqd_rd_tract[idx]=0; 
+				mmcqd_rd_bit[idx]=0; 				
+				mmcqd_wr_rq_count[idx]=0;
+				mmcqd_rd_rq_count[idx]=0;
+}
+#endif
+//#undef FEATURE_STORAGE_PID_LOGGER
+#if defined(FEATURE_STORAGE_PID_LOGGER)
+
+struct struct_pid_logger g_pid_logger[PID_ID_CNT]={{0,0,{0},{0},{0},{0}}};
+
+
+
+unsigned char *page_logger = NULL;
+spinlock_t g_locker;
+
+#endif
 static int mmc_blk_issue_rw_rq(struct mmc_queue *mq, struct request *rqc)
 {
 	struct mmc_blk_data *md = mq->data;
@@ -1748,13 +2768,187 @@ static int mmc_blk_issue_rw_rq(struct mmc_queue *mq, struct request *rqc)
 	struct mmc_async_req *areq;
 	const u8 packed_nr = 2;
 	u8 reqs = 0;
+  unsigned long long time1 = 0,time2 = 0;
+#if defined(FEATURE_STORAGE_PERF_INDEX)
+	pid_t mmcqd_pid=0;
+	unsigned long long t_period=0, t_usage=0;
+	unsigned int t_percent=0;
+	unsigned int perf_meter=0; 
+	unsigned int rq_byte=0,rq_sector=0,sect_offset=0;
+	unsigned int diversity=0;
+	unsigned int idx=0;
+	unsigned char i=0;
+#ifdef FEATURE_STORAGE_META_LOG
+	unsigned int mmcmetaindex=0;
+#endif
+#endif
+#if defined(FEATURE_STORAGE_PID_LOGGER)
+	unsigned int index=0;
+#endif
 
 	if (!rqc && !mq->mqrq_prev->req)
 		return 0;
+	time1 = sched_clock();
 
 	if (rqc)
 		reqs = mmc_blk_prep_packed_list(mq, rqc);
+#if defined(FEATURE_STORAGE_PERF_INDEX)
+			mmcqd_pid = task_pid_nr(current);
+			if(mmcqd[0] ==0)
+					mmcqd[0] = mmcqd_pid;			
 
+			for(i=0;i<ID_CNT;i++)			
+			{
+				if(mmcqd_pid == mmcqd[i]) 
+				{
+					idx=i;
+					break;			
+				}			
+				if ((mmcqd[i] == 0) ||( i==ID_CNT-1))
+				{
+					mmcqd[i]=mmcqd_pid;
+					idx=i;
+					break;
+				}				
+			}
+			
+			mmcqd_read_clear[idx] = 1;
+			if(mmccid_tag_t1==0)
+				mmccid_tag_t1 = time1;
+			t_period = time1 - mmccid_tag_t1;
+			if(t_period >= (unsigned long long )((PRT_TIME_PERIOD)*(unsigned long long )10))
+			{
+				xlog_printk(ANDROID_LOG_DEBUG, "BLOCK_TAG", "MMC Queue Thread:%d, %d, %d, %d, %d \n", mmcqd[0], mmcqd[1], mmcqd[2], mmcqd[3], mmcqd[4]);  
+				xlog_printk(ANDROID_LOG_DEBUG, "BLOCK_TAG", "MMC CID: %lx %lx %lx %lx \n", g_u32_cid[0], g_u32_cid[1], g_u32_cid[2], g_u32_cid[3]);
+				mmccid_tag_t1 = time1;
+			}
+			if(mmcqd_tag_t1[idx]==0)
+				mmcqd_tag_t1[idx] = time1;			
+			t_period = time1 - mmcqd_tag_t1[idx];
+			
+			if(t_period >= (unsigned long long )PRT_TIME_PERIOD)
+			{
+				mmcqd_read_clear[idx] = 2;
+				mmcqd_work_percent[idx] = 1;
+				mmcqd_r_throughput[idx] = 0;
+				mmcqd_w_throughput[idx] = 0;
+				t_usage = mmcqd_t_usage_wr [idx] + mmcqd_t_usage_rd[idx];
+				if(t_period > t_usage*100)
+					xlog_printk(ANDROID_LOG_DEBUG, "BLOCK_TAG", "mmcqd:%d Workload < 1%%, duty %lld, period %lld, req_cnt=%d \n", mmcqd[idx], t_usage, t_period, mmcqd_rq_count[idx]);
+				else
+				{
+					do_div(t_period, 100);	//boundary issue
+					t_percent =((unsigned int)t_usage)/((unsigned int)t_period);						
+					mmcqd_work_percent[idx] = t_percent;
+					xlog_printk(ANDROID_LOG_DEBUG, "BLOCK_TAG", "mmcqd:%d Workload=%d%%, duty %lld, period %lld00, req_cnt=%d \n", mmcqd[idx], t_percent, t_usage, t_period, mmcqd_rq_count[idx]);	//period %lld00 == period %lld x100
+				}
+				if(mmcqd_wr_rq_count[idx] >= 2)
+				{
+					diversity = mmcqd_wr_offset[idx]/(mmcqd_wr_rq_count[idx]-1);
+					xlog_printk(ANDROID_LOG_DEBUG, "BLOCK_TAG", "mmcqd:%d Write Diversity=%d sectors offset, req_cnt=%d, break_cnt=%d, tract_cnt=%d, bit_cnt=%d\n", mmcqd[idx], diversity, mmcqd_wr_rq_count[idx], mmcqd_wr_break[idx], mmcqd_wr_tract[idx], mmcqd_wr_bit[idx]);
+				}
+				if(mmcqd_rd_rq_count[idx] >= 2)
+				{
+					diversity = mmcqd_rd_offset[idx]/(mmcqd_rd_rq_count[idx]-1);
+					xlog_printk(ANDROID_LOG_DEBUG, "BLOCK_TAG", "mmcqd:%d Read Diversity=%d sectors offset, req_cnt=%d, break_cnt=%d, tract_cnt=%d, bit_cnt=%d\n", mmcqd[idx], diversity, mmcqd_rd_rq_count[idx], mmcqd_rd_break[idx], mmcqd_rd_tract[idx], mmcqd_rd_bit[idx]);
+				}
+				if(mmcqd_t_usage_wr[idx])
+				{
+					do_div(mmcqd_t_usage_wr[idx], 1000000);	//boundary issue
+					if(mmcqd_t_usage_wr[idx])	// discard print if duration will <1ms
+					{
+						perf_meter = (mmcqd_rq_size_wr[idx])/((unsigned int)mmcqd_t_usage_wr[idx]); //kb/s
+						mmcqd_w_throughput[idx] = perf_meter;
+						xlog_printk(ANDROID_LOG_DEBUG, "BLOCK_TAG", "mmcqd:%d Write Throughput=%d kB/s, size: %d bytes, time:%lld ms\n", mmcqd[idx], perf_meter, mmcqd_rq_size_wr[idx], mmcqd_t_usage_wr[idx]);
+					}
+				}
+				if(mmcqd_t_usage_rd[idx])
+				{
+					do_div(mmcqd_t_usage_rd[idx], 1000000);	//boundary issue
+					if(mmcqd_t_usage_rd[idx])	// discard print if duration will <1ms
+					{
+						perf_meter = (mmcqd_rq_size_rd[idx])/((unsigned int)mmcqd_t_usage_rd[idx]); //kb/s					
+						mmcqd_r_throughput[idx] = perf_meter;
+						xlog_printk(ANDROID_LOG_DEBUG, "BLOCK_TAG", "mmcqd:%d Read Throughput=%d kB/s, size: %d bytes, time:%lld ms\n", mmcqd[idx], perf_meter, mmcqd_rq_size_rd[idx], mmcqd_t_usage_rd[idx]);  					
+					}
+				}
+				mmcqd_tag_t1[idx]=time1;
+				g_var_clear(idx);
+#ifdef FEATURE_STORAGE_META_LOG			
+				mmcmetaindex = mmc_get_devidx(md->disk);
+				xlog_printk(ANDROID_LOG_DEBUG, "BLOCK_TAG", "mmcqd metarw WR:%d NWR:%d HR:%d WDR:%d HDR:%d WW:%d NWW:%d HW:%d\n", 
+					metadata_logger[mmcmetaindex].metadata_rw_logger[0], metadata_logger[mmcmetaindex].metadata_rw_logger[1], 
+					metadata_logger[mmcmetaindex].metadata_rw_logger[2], metadata_logger[mmcmetaindex].metadata_rw_logger[3], 
+					metadata_logger[mmcmetaindex].metadata_rw_logger[4], metadata_logger[mmcmetaindex].metadata_rw_logger[5], 
+					metadata_logger[mmcmetaindex].metadata_rw_logger[6], metadata_logger[mmcmetaindex].metadata_rw_logger[7]);  					
+				clear_metadata_rw_status(md->disk->first_minor);
+#endif
+#if defined(FEATURE_STORAGE_PID_LOGGER)
+				do {
+					int i;
+					for(index=0; index<PID_ID_CNT; index++) {
+						
+						if( g_pid_logger[index].current_pid!=0 && g_pid_logger[index].current_pid == mmcqd_pid)
+							break;
+					}
+					if( index == PID_ID_CNT )
+						break;
+					for( i=0; i<PID_LOGGER_COUNT; i++) {
+						//printk(KERN_INFO"hank mmcqd %d %d", g_pid_logger[index].pid_logger[i], mmcqd_pid);
+						if( g_pid_logger[index].pid_logger[i] == 0)
+							break;
+						sprintf (g_pid_logger[index].pid_buffer+i*37, "{%05d:%05d:%08d:%05d:%08d}", g_pid_logger[index].pid_logger[i], g_pid_logger[index].pid_logger_counter[i], g_pid_logger[index].pid_logger_length[i], g_pid_logger[index].pid_logger_r_counter[i], g_pid_logger[index].pid_logger_r_length[i]);					
+
+					}
+					if( i != 0) {
+						xlog_printk(ANDROID_LOG_DEBUG, "BLOCK_TAG", "mmcqd pid:%d %s\n", g_pid_logger[index].current_pid, g_pid_logger[index].pid_buffer);
+						memset( &(g_pid_logger[index].pid_logger), 0, sizeof(struct struct_pid_logger)-(unsigned long)&(((struct struct_pid_logger *)0)->pid_logger));
+
+					}
+					g_pid_logger[index].pid_buffer[0] = '\0';
+					
+				} while(0);
+#endif
+				
+			}
+		if( rqc )
+              {
+			rq_byte = blk_rq_bytes(rqc);
+			rq_sector = blk_rq_sectors(rqc);			
+			if(rq_data_dir(rqc) == WRITE)
+			{
+				mmcqd_wr_rq_count[idx]++;				
+				if(mmcqd_wr_offset_tag[idx]>0)
+				{
+					sect_offset = abs(blk_rq_pos(rqc) - mmcqd_wr_offset_tag[idx]);  
+					mmcqd_wr_offset[idx] += sect_offset;
+					if(sect_offset == 1)
+						mmcqd_wr_break[idx]++;	
+				}
+				mmcqd_wr_offset_tag[idx] = blk_rq_pos(rqc) + rq_sector;				
+				if(rq_sector <= 1)	//512 bytes
+					mmcqd_wr_bit[idx] ++;
+				else if(rq_sector >= 1016)					//508kB
+					mmcqd_wr_tract[idx] ++;
+			}
+			else	//read
+			{
+				mmcqd_rd_rq_count[idx]++;
+				if(mmcqd_rd_offset_tag[idx]>0)
+				{
+					sect_offset = abs(blk_rq_pos(rqc) - mmcqd_rd_offset_tag[idx]);  
+					mmcqd_rd_offset[idx] += sect_offset;
+					if(sect_offset == 1)
+						mmcqd_rd_break[idx]++;		
+				}
+				mmcqd_rd_offset_tag[idx] = blk_rq_pos(rqc) + rq_sector;				
+				if(rq_sector <= 1)	//512 bytes
+					mmcqd_rd_bit[idx] ++;
+				else if(rq_sector >= 1016)					//508kB
+					mmcqd_rd_tract[idx] ++;
+			}
+              }
+#endif
 	do {
 		if (rqc) {
 			/*
@@ -1889,6 +3083,24 @@ static int mmc_blk_issue_rw_rq(struct mmc_queue *mq, struct request *rqc)
 			}
 		}
 	} while (ret);
+	time2 = sched_clock();
+#if defined(FEATURE_STORAGE_PERF_INDEX)
+	if( rqc )
+        {
+		if(rq_data_dir(rqc) == WRITE)
+		{
+			mmcqd_t_usage_wr[idx] += time2-time1;
+			mmcqd_rq_size_wr[idx] += rq_byte;
+		}
+		else
+		{
+			mmcqd_t_usage_rd[idx] += time2-time1;
+			mmcqd_rq_size_rd[idx] += rq_byte;				
+		}
+		mmcqd_rq_count[idx]++;
+		mmcqd_last_t2[idx] = time2;
+	}
+#endif
 
 	return 1;
 
@@ -1930,12 +3142,23 @@ static int mmc_blk_issue_rq(struct mmc_queue *mq, struct request *req)
 	struct mmc_blk_data *md = mq->data;
 	struct mmc_card *card = md->queue.card;
 	struct mmc_host *host = card->host;
+	unsigned req_cmd_flags = req ? req->cmd_flags : 0;
 	unsigned long flags;
+	int special = 0;
+
+#ifdef CONFIG_MMC_BLOCK_DEFERRED_RESUME
+	if (mmc_bus_needs_resume(card->host))
+		mmc_resume_bus(card->host);
+#endif
 
 	if (req && !mq->mqrq_prev->req)
 		/* claim host only for the first request */
 		mmc_claim_host(card->host);
 
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	if (card->type == MMC_TYPE_MMC)
+		mmc_select_card(card);
+#endif
 	ret = mmc_blk_part_switch(card, md);
 	if (ret) {
 		if (req) {
@@ -1946,6 +3169,8 @@ static int mmc_blk_issue_rq(struct mmc_queue *mq, struct request *req)
 	}
 
 	mq->flags &= ~MMC_QUEUE_NEW_REQUEST;
+	if(req && (req->cmd_flags & MMC_REQ_SPECIAL_MASK))
+		special = 1;
 	if (req && req->cmd_flags & REQ_DISCARD) {
 		/* complete ongoing async transfer before issuing discard */
 		if (card->host->areq)
@@ -1970,8 +3195,8 @@ static int mmc_blk_issue_rq(struct mmc_queue *mq, struct request *req)
 	}
 
 out:
-	if ((!req && !(mq->flags & MMC_QUEUE_NEW_REQUEST)) ||
-	     (req && (req->cmd_flags & MMC_REQ_SPECIAL_MASK)))
+	if (((!req && !(mq->flags & MMC_QUEUE_NEW_REQUEST)) || special ) ||
+	     (req && (req_cmd_flags & MMC_REQ_SPECIAL_MASK)))
 		/*
 		 * Release host when there are no more requests
 		 * and after special request(discard, flush) is done.
@@ -1988,12 +3213,36 @@ static inline int mmc_blk_readonly(struct mmc_card *card)
 	       !(card->csd.cmdclass & CCC_BLOCK_WRITE);
 }
 
+#if defined(CONFIG_ARCH_MT8590_ICX)
+static int icx_get_name_idx(const unsigned long *addr, unsigned long size, int is_sd, struct mmc_host *host)
+{
+	int i = 0;
+
+	for (i = 0; i < size; i++) {
+		i = find_next_zero_bit(addr, size, i);
+		if ( is_sd && !(i == 0 || i == 3)) {  // 0,3 is reserved for mmc
+			return host->index;
+		}
+		else if (!is_sd && !(i == 1 || i == 2)) { // 1,2 is reserved for sdc
+			return i;
+		}
+	}
+	return i;
+}
+#endif
+
+#if defined(FEATURE_STORAGE_PID_LOGGER)
+extern unsigned int get_memory_size(void);
+#endif
+#ifdef CONFIG_MTK_EXTMEM
+extern void* extmem_malloc_page_align(size_t bytes);
+#endif
 static struct mmc_blk_data *mmc_blk_alloc_req(struct mmc_card *card,
-					      struct device *parent,
-					      sector_t size,
-					      bool default_ro,
-					      const char *subname,
-					      int area_type)
+						struct device *parent,
+						sector_t size,
+						bool default_ro,
+						const char *subname,
+						int area_type)
 {
 	struct mmc_blk_data *md;
 	int devidx, ret;
@@ -2016,7 +3265,11 @@ static struct mmc_blk_data *mmc_blk_alloc_req(struct mmc_card *card,
 	 * index anymore so we keep track of a name index.
 	 */
 	if (!subname) {
+#if defined(CONFIG_ARCH_MT8590_ICX)
+		md->name_idx = icx_get_name_idx(name_use, max_devices, mmc_card_sd(card), card->host);
+#else
 		md->name_idx = find_first_zero_bit(name_use, max_devices);
+#endif
 		__set_bit(md->name_idx, name_use);
 	} else
 		md->name_idx = ((struct mmc_blk_data *)
@@ -2043,6 +3296,27 @@ static struct mmc_blk_data *mmc_blk_alloc_req(struct mmc_card *card,
 	ret = mmc_init_queue(&md->queue, card, &md->lock, subname);
 	if (ret)
 		goto err_putdisk;
+#if defined(FEATURE_STORAGE_PID_LOGGER)
+	if( !page_logger){
+		//num_page_logger = sizeof(struct page_pid_logger);
+		//page_logger = vmalloc(num_physpages*sizeof(struct page_pid_logger));
+                // solution: use get_memory_size to obtain the size from start pfn to max pfn
+
+                int count = get_memory_size() >> PAGE_SHIFT;
+#ifdef CONFIG_MTK_EXTMEM
+		page_logger = extmem_malloc_page_align(count * sizeof(struct page_pid_logger));
+#else
+		page_logger = vmalloc(count * sizeof(struct page_pid_logger));
+#endif
+		if( page_logger) {
+			memset( page_logger, -1, count*sizeof( struct page_pid_logger));
+		}
+		spin_lock_init(&g_locker);
+	}
+#endif
+#if defined(FEATURE_STORAGE_META_LOG)
+	check_perdev_minors = perdev_minors;
+#endif
 
 	md->queue.issue_fn = mmc_blk_issue_rq;
 	md->queue.data = md;
@@ -2054,6 +3328,7 @@ static struct mmc_blk_data *mmc_blk_alloc_req(struct mmc_card *card,
 	md->disk->queue = md->queue.queue;
 	md->disk->driverfs_dev = parent;
 	set_disk_ro(md->disk, md->read_only || default_ro);
+	md->disk->flags = GENHD_FL_EXT_DEVT;
 	if (area_type & MMC_BLK_DATA_AREA_RPMB)
 		md->disk->flags |= GENHD_FL_NO_PART_SCAN;
 
@@ -2116,6 +3391,10 @@ static struct mmc_blk_data *mmc_blk_alloc_req(struct mmc_card *card,
 static struct mmc_blk_data *mmc_blk_alloc(struct mmc_card *card)
 {
 	sector_t size;
+#ifdef CONFIG_MTK_EMMC_SUPPORT
+    unsigned int l_reserve;
+	struct storage_info s_info = {0};
+#endif
 	struct mmc_blk_data *md;
 
 	if (!mmc_card_sd(card) && mmc_card_blockaddr(card)) {
@@ -2132,8 +3411,30 @@ static struct mmc_blk_data *mmc_blk_alloc(struct mmc_card *card)
 		size = card->csd.capacity << (card->csd.read_blkbits - 9);
 	}
 
+	if(!mmc_card_sd(card)){
+#ifdef CONFIG_MTK_EMMC_SUPPORT
+            msdc_get_info(EMMC_CARD_BOOT, EMMC_RESERVE, &s_info);
+            l_reserve =  s_info.emmc_reserve;
+#ifndef CONFIG_ICX_SILENT_LOG
+            printk("l_reserve = 0x%x\n", l_reserve);
+#else
+            pr_debug("l_reserve = 0x%x\n", l_reserve);
+#endif
+            size -= l_reserve;                         /*reserved for 64MB (emmc otp + emmc combo offset + reserved)*/
+#endif
+    }
 	md = mmc_blk_alloc_req(card, &card->dev, size, false, NULL,
 					MMC_BLK_DATA_AREA_MAIN);
+
+#ifdef CONFIG_ICX_MMC_TEST
+	if(md->name_idx == 0){
+		/* set chip 0 card structure. */
+		loader_part_chip_card = card;
+	}
+
+	icx_mmc_test();
+#endif /* CONFIG_ICX_MMC_TEST */
+
 	return md;
 }
 
@@ -2280,6 +3581,9 @@ force_ro_fail:
 #define CID_MANFID_TOSHIBA	0x11
 #define CID_MANFID_MICRON	0x13
 #define CID_MANFID_SAMSUNG	0x15
+#define CID_MANFID_SANDISK_NEW	0x45
+#define CID_MANFID_HYNIX	0x90
+#define CID_MANFID_KSI		0x70
 
 static const struct mmc_fixup blk_fixups[] =
 {
@@ -2293,7 +3597,8 @@ static const struct mmc_fixup blk_fixups[] =
 		  MMC_QUIRK_INAND_CMD38),
 	MMC_FIXUP("SEM32G", CID_MANFID_SANDISK, 0x100, add_quirk,
 		  MMC_QUIRK_INAND_CMD38),
-
+	MMC_FIXUP(CID_NAME_ANY, CID_MANFID_SANDISK_NEW, CID_OEMID_ANY, add_quirk,
+		  MMC_QUIRK_PON),
 	/*
 	 * Some MMC cards experience performance degradation with CMD23
 	 * instead of CMD12-bounded multiblock transfers. For now we'll
@@ -2337,10 +3642,33 @@ static const struct mmc_fixup blk_fixups[] =
 		  MMC_QUIRK_SEC_ERASE_TRIM_BROKEN),
 	MMC_FIXUP("VZL00M", CID_MANFID_SAMSUNG, CID_OEMID_ANY, add_quirk_mmc,
 		  MMC_QUIRK_SEC_ERASE_TRIM_BROKEN),
+#ifdef CONFIG_MTK_EMMC_CACHE
+	/*
+	* Some MMC cards cache feature, cannot flush the previous cache data by force programming or reliable write
+	* which cannot gurrantee the strong order betwee meta data and file data.
+	*/
+	MMC_FIXUP(CID_NAME_ANY, CID_MANFID_SANDISK, CID_OEMID_ANY, add_quirk_mmc,
+		  MMC_QUIRK_DISABLE_CACHE),
+#endif
+	/* Hynix 4.41 trim will lead boot up failed. */
+	MMC_FIXUP(CID_NAME_ANY, CID_MANFID_HYNIX, CID_OEMID_ANY, add_quirk_mmc,
+		  MMC_QUIRK_TRIM_UNSTABLE),
 
+	/* KSI PRV=0x3 trim will lead write performance drop. */
+	MMC_FIXUP(CID_NAME_ANY, CID_MANFID_KSI, CID_OEMID_ANY, add_quirk_mmc_ksi_v03_skip_trim,
+		  MMC_QUIRK_KSI_V03_SKIP_TRIM),
+
+
+#ifdef CONFIG_MMC_SAMSUNG_SMART
+	MMC_FIXUP(CID_NAME_ANY, CID_MANFID_SAMSUNG, CID_OEMID_ANY,
+			add_quirk_mmc, MMC_QUIRK_SAMSUNG_SMART),
+#endif /* CONFIG_MMC_SAMSUNG_SMART */
 	END_FIXUP
 };
 
+#if defined(CONFIG_MTK_EMMC_SUPPORT)
+	extern void emmc_create_sys_symlink (struct mmc_card *card);
+#endif
 static int mmc_blk_probe(struct mmc_card *card)
 {
 	struct mmc_blk_data *md, *part_md;
@@ -2368,6 +3696,10 @@ static int mmc_blk_probe(struct mmc_card *card)
 	mmc_set_drvdata(card, md);
 	mmc_fixup_device(card, blk_fixups);
 
+	printk("[%s]: %s by manufacturer settings, quirks=0x%x\n", __func__, md->disk->disk_name, card->quirks);
+#ifdef CONFIG_MMC_BLOCK_DEFERRED_RESUME
+	mmc_set_bus_resume_policy(card->host, 1);
+#endif
 	if (mmc_add_disk(md))
 		goto out;
 
@@ -2375,6 +3707,9 @@ static int mmc_blk_probe(struct mmc_card *card)
 		if (mmc_add_disk(part_md))
 			goto out;
 	}
+#if defined(CONFIG_MTK_EMMC_SUPPORT)
+	emmc_create_sys_symlink(card);
+#endif
 	return 0;
 
  out:
@@ -2393,6 +3728,9 @@ static void mmc_blk_remove(struct mmc_card *card)
 	mmc_release_host(card->host);
 	mmc_blk_remove_req(md);
 	mmc_set_drvdata(card, NULL);
+#ifdef CONFIG_MMC_BLOCK_DEFERRED_RESUME
+	mmc_set_bus_resume_policy(card->host, 0);
+#endif
 }
 
 #ifdef CONFIG_PM

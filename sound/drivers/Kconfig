@@ -220,4 +220,16 @@ config SND_AC97_POWER_SAVE_DEFAULT
 
 	  See SND_AC97_POWER_SAVE for more details.
 
+config SND_ALOOP_AUDIO_OUT_BUFFER_PERIOD_NUM
+	int "snd-aloop playback delay period num"
+	default 8
+
+config SND_ALOOP_AUDIO_OUT_DELAY_US
+	int "snd-aloop audio out delay us"
+	default 0
+
+config SND_ALOOP_RATE_48K_SERIES_ONLY_MODE
+	bool "snd-aloop rate 48k only mode"
+	default n
+
 endif	# SND_DRIVERS

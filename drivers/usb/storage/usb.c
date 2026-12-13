@@ -73,6 +73,10 @@
 #include "sierra_ms.h"
 #include "option_ms.h"
 
+#if defined(CONFIG_ARCH_MT8590_ICX) && defined(CONFIG_USB_STORAGE)
+DEFINE_MUTEX(usbstor_mutex);
+#endif
+
 /* Some informational data */
 MODULE_AUTHOR("Matthew Dharm <mdharm-usb@one-eyed-alien.net>");
 MODULE_DESCRIPTION("USB Mass Storage driver for Linux");
@@ -311,6 +315,9 @@ static int usb_stor_control_thread(void * __us)
 
 		/* lock the device pointers */
 		mutex_lock(&(us->dev_mutex));
+#if defined(CONFIG_ARCH_MT8590_ICX) && defined(CONFIG_USB_STORAGE)
+		mutex_lock(&usbstor_mutex);
+#endif
 
 		/* lock access to the state */
 		scsi_lock(host);
@@ -318,6 +325,9 @@ static int usb_stor_control_thread(void * __us)
 		/* When we are called with no command pending, we're done */
 		if (us->srb == NULL) {
 			scsi_unlock(host);
+#if defined(CONFIG_ARCH_MT8590_ICX) && defined(CONFIG_USB_STORAGE)
+			mutex_unlock(&usbstor_mutex);
+#endif
 			mutex_unlock(&us->dev_mutex);
 			usb_stor_dbg(us, "-- exiting\n");
 			break;
@@ -405,6 +415,9 @@ SkipForAbort:
 		us->srb = NULL;
 		scsi_unlock(host);
 
+#if defined(CONFIG_ARCH_MT8590_ICX) && defined(CONFIG_USB_STORAGE)
+		mutex_unlock(&usbstor_mutex);
+#endif
 		/* unlock the device pointers */
 		mutex_unlock(&us->dev_mutex);
 	} /* for (;;) */

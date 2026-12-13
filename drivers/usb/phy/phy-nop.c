@@ -6,6 +6,7 @@
  *
  * Copyright (C) 2009 Texas Instruments Inc
  * Author: Ajay Kumar Gupta <ajay.gupta@ti.com>
+ * Copyright (C) 2017 Mediatek Inc.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -44,7 +45,8 @@ struct nop_usb_xceiv {
 	struct regulator *reset;
 };
 
-static struct platform_device *pd;
+static struct platform_device *pd = NULL;
+static struct platform_device *pd1 = NULL;
 
 void usb_nop_xceiv_register(void)
 {
@@ -58,12 +60,49 @@ void usb_nop_xceiv_register(void)
 }
 EXPORT_SYMBOL(usb_nop_xceiv_register);
 
+void mtk_usb_nop_xceiv_register(int id)
+{
+	printk("id = %d %s %d\n",id,__func__,__LINE__);
+	if (pd && pd1)
+		return;
+	
+	if(0 == id){
+		pd = platform_device_register_simple("nop_usb_xceiv", 0, NULL, 0);
+		if (!pd) {
+			printk(KERN_ERR "Unable to register usb nop transceiver id = 0\n");
+			return;
+		}
+	}
+	
+	if(1 == id){
+		pd1 = platform_device_register_simple("nop_usb_xceiv", 1, NULL, 0);
+		if (!pd1) {
+			printk(KERN_ERR "Unable to register usb nop transceiver id = 1\n");
+			return;
+		}
+	}
+}
+EXPORT_SYMBOL(mtk_usb_nop_xceiv_register);
+
 void usb_nop_xceiv_unregister(void)
 {
 	platform_device_unregister(pd);
 	pd = NULL;
 }
 EXPORT_SYMBOL(usb_nop_xceiv_unregister);
+void mtk_usb_nop_xceiv_unregister(int id)
+{
+	if(0 == id && pd){
+		platform_device_unregister(pd);
+		pd = NULL;
+	}
+
+	if(1 == id && pd1){
+		platform_device_unregister(pd1);
+		pd1 = NULL;
+	}
+}
+EXPORT_SYMBOL(mtk_usb_nop_xceiv_unregister);
 
 static int nop_set_suspend(struct usb_phy *x, int suspend)
 {
@@ -221,6 +260,7 @@ static int nop_usb_xceiv_probe(struct platform_device *pdev)
 	nop->phy.shutdown	= nop_shutdown;
 	nop->phy.state		= OTG_STATE_UNDEFINED;
 	nop->phy.type		= type;
+	nop->phy.id         = pdev->id;
 
 	nop->phy.otg->phy		= &nop->phy;
 	nop->phy.otg->set_host		= nop_set_host;

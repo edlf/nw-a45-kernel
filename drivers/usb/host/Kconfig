@@ -29,6 +29,7 @@ if USB_XHCI_HCD
 
 config USB_XHCI_PLATFORM
 	tristate
+	default MTK_XHCI
 
 config USB_XHCI_HCD_DEBUGGING
 	bool "Debugging for the xHCI host controller"
@@ -702,3 +703,16 @@ config USB_HCD_SSB
 	  for ehci and ohci.
 
 	  If unsure, say N.
+
+config ENABLE_USB_SLEW_RATE_FIXED
+	bool "Enable fixed slew rate"
+	default n
+	help
+	  Enable this if you want to specify a certain slew rate
+
+config USB_SLEW_RATE_FIXED
+	int "Fixed USB slew rate"
+	depends on ENABLE_USB_SLEW_RATE_FIXED
+	help
+	  Set USB HS slew rate to fixed value
+	  Range: 0-7 (0: fastest)

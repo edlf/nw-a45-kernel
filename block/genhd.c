@@ -2,6 +2,12 @@
  *  gendisk handling
  */
 
+/*
+ * ChangeLog:
+ *   2015 changed by Sony Corporation
+ *     Implement ICX platform features.
+ */
+
 #include <linux/module.h>
 #include <linux/fs.h>
 #include <linux/genhd.h>
@@ -17,6 +23,8 @@
 #include <linux/kobj_map.h>
 #include <linux/mutex.h>
 #include <linux/idr.h>
+#include <linux/ctype.h>
+#include <linux/fs_uuid.h>
 #include <linux/log2.h>
 #include <linux/pm_runtime.h>
 
@@ -502,6 +510,82 @@ static int exact_lock(dev_t devt, void *data)
 	return 0;
 }
 
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+int disk_uevent_parse_parts_done(struct gendisk *disk)
+{
+	const int	MAX_PARTITIONS = 16;
+
+	enum disk_uevent_parse_parts_envp {
+		DISK_UEVENT_PARSE_PARTS_TAG = 0,
+		DISK_UEVENT_PARSE_PARTS_PARTS_LIST,
+		DISK_UEVENT_PARSE_PARTS_NULL,
+		DISK_UEVENT_PARSE_PARTS_NUM,
+	};
+
+	const char format_tag[] =     "PARSE_PARTS_DONE=1";
+	const char var_parts_list[] = "PARTS_LIST=";
+
+#define	ALIGN_UP_N(a,n)	((((a)+(n)-1) / (n)) * (n))
+
+	struct disk_uevent_parse_parts_envp_buf {
+		char	tag[       ALIGN_UP_N((sizeof(format_tag)+sizeof(long)*3), sizeof(long))];
+		char	parts_list[ALIGN_UP_N((sizeof(var_parts_list)+(sizeof(int)*3+1)*MAX_PARTITIONS), sizeof(long))];
+	};
+
+	int					result = 0;
+	int					ret;
+	int					parts_num;
+
+	struct					disk_part_iter piter;
+	struct					hd_struct *part;
+	char					*envp[DISK_UEVENT_PARSE_PARTS_NUM];
+	struct disk_uevent_parse_parts_envp_buf	*buf;
+	char					*plist;
+
+	buf = kzalloc(sizeof(*buf), GFP_KERNEL);
+	if (!buf) {
+		pr_err("%s: Not enough memory. disk_name=%s\n",__func__, disk->disk_name);
+		return -ENOMEM;
+	}
+
+	envp[DISK_UEVENT_PARSE_PARTS_TAG] =         &(buf->tag[0]);
+	envp[DISK_UEVENT_PARSE_PARTS_PARTS_LIST] =  &(buf->parts_list[0]);
+	envp[DISK_UEVENT_PARSE_PARTS_NULL] =        NULL;
+
+	snprintf(buf->tag, sizeof(buf->tag), format_tag);
+
+	memcpy(&(buf->parts_list[0]), var_parts_list, sizeof(var_parts_list)-1);
+	plist = &(buf->parts_list[0]) + sizeof(var_parts_list)-1;
+
+	parts_num = 0;
+	disk_part_iter_init(&piter, disk, 0);
+	while ((part = disk_part_iter_next(&piter))) {
+		if (parts_num >= MAX_PARTITIONS) {
+			pr_info("%s: Too many partitons, truncate. disk_name=%s\n", __func__, disk->disk_name);
+			break;
+		}
+		if (parts_num > 0) {
+			*plist=',';
+			plist++;
+		}
+		plist += snprintf(plist, sizeof(int)*3, "%d", part->partno);
+		parts_num++;
+	}
+	disk_part_iter_exit(&piter);
+
+
+	ret = kobject_uevent_env(&(disk_to_dev(disk)->kobj), KOBJ_CHANGE, envp);
+	if (ret != 0) {
+		pr_err("%s: Fail to uevent. disk_name=%s\n",
+			__func__, disk->disk_name
+		);
+		result = ret;
+	}
+	kfree(buf);
+	return result;
+}
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
+
 static void register_disk(struct gendisk *disk)
 {
 	struct device *ddev = disk_to_dev(disk);
@@ -561,11 +645,26 @@ exit:
 	dev_set_uevent_suppress(ddev, 0);
 	kobject_uevent(&ddev->kobj, KOBJ_ADD);
 
+#if (!defined(CONFIG_ARCH_MT8590_ICX))
+/* MTK released source. */
 	/* announce possible partitions */
 	disk_part_iter_init(&piter, disk, 0);
 	while ((part = disk_part_iter_next(&piter)))
 		kobject_uevent(&part_to_dev(part)->kobj, KOBJ_ADD);
 	disk_part_iter_exit(&piter);
+#else /* (!defined(CONFIG_ARCH_MT8590_ICX)) */
+/* ICX platform. */
+	/* always do */ {
+		/* announce possible partitions */
+		disk_part_iter_init(&piter, disk, 0);
+		while ((part = disk_part_iter_next(&piter))) {
+			kobject_uevent(&part_to_dev(part)->kobj, KOBJ_ADD);
+		}
+		disk_part_iter_exit(&piter);
+		/* announce maximum partiton number. */
+		disk_uevent_parse_parts_done(disk);
+	}
+#endif /* (!defined(CONFIG_ARCH_MT8590_ICX)) */
 }
 
 /**
@@ -1107,6 +1206,22 @@ static void disk_release(struct device *dev)
 		blk_put_queue(disk->queue);
 	kfree(disk);
 }
+
+static int disk_uevent(struct device *dev, struct kobj_uevent_env *env)
+{
+	struct gendisk *disk = dev_to_disk(dev);
+	struct disk_part_iter piter;
+	struct hd_struct *part;
+	int cnt = 0;
+
+	disk_part_iter_init(&piter, disk, 0);
+	while((part = disk_part_iter_next(&piter)))
+		cnt++;
+	disk_part_iter_exit(&piter);
+	add_uevent_var(env, "NPARTS=%u", cnt);
+	return 0;
+}
+
 struct class block_class = {
 	.name		= "block",
 };
@@ -1126,6 +1241,7 @@ static struct device_type disk_type = {
 	.groups		= disk_attr_groups,
 	.release	= disk_release,
 	.devnode	= block_devnode,
+	.uevent		= disk_uevent,
 };
 
 #ifdef CONFIG_PROC_FS
@@ -1376,6 +1492,87 @@ int invalidate_partition(struct gendisk *disk, int partno)
 
 EXPORT_SYMBOL(invalidate_partition);
 
+dev_t blk_lookup_fs_info(struct fs_info *seek)
+{
+	dev_t devt = MKDEV(0, 0);
+	struct class_dev_iter iter;
+	struct device *dev;
+	int best_score = 0;
+
+	class_dev_iter_init(&iter, &block_class, NULL, &disk_type);
+	while (best_score < 3 && (dev = class_dev_iter_next(&iter))) {
+		struct gendisk *disk = dev_to_disk(dev);
+		struct disk_part_iter piter;
+		struct hd_struct *part;
+
+		disk_part_iter_init(&piter, disk, DISK_PITER_INCL_PART0);
+
+		while (best_score < 3 && (part = disk_part_iter_next(&piter))) {
+			int score = part_matches_fs_info(part, seek);
+			if (score > best_score) {
+				devt = part_devt(part);
+				best_score = score;
+			}
+		}
+		disk_part_iter_exit(&piter);
+	}
+	class_dev_iter_exit(&iter);
+	return devt;
+}
+EXPORT_SYMBOL_GPL(blk_lookup_fs_info);
+
+/* Caller uses NULL, key to start. For each match found, we return a bdev on
+ * which we have done blkdev_get, and we do the blkdev_put on block devices
+ * that are passed to us. When no more matches are found, we return NULL.
+ */
+struct block_device *next_bdev_of_type(struct block_device *last,
+	const char *key)
+{
+	dev_t devt = MKDEV(0, 0);
+	struct class_dev_iter iter;
+	struct device *dev;
+	struct block_device *next = NULL, *bdev;
+	int got_last = 0;
+
+	if (!key)
+		goto out;
+
+	class_dev_iter_init(&iter, &block_class, NULL, &disk_type);
+	while (!devt && (dev = class_dev_iter_next(&iter))) {
+		struct gendisk *disk = dev_to_disk(dev);
+		struct disk_part_iter piter;
+		struct hd_struct *part;
+
+		disk_part_iter_init(&piter, disk, DISK_PITER_INCL_PART0);
+
+		while ((part = disk_part_iter_next(&piter))) {
+			bdev = bdget(part_devt(part));
+			if (last && !got_last) {
+				if (last == bdev)
+					got_last = 1;
+				continue;
+			}
+
+			if (blkdev_get(bdev, FMODE_READ, 0))
+				continue;
+
+			if (bdev_matches_key(bdev, key)) {
+				next = bdev;
+				break;
+			}
+
+			blkdev_put(bdev, FMODE_READ);
+		}
+		disk_part_iter_exit(&piter);
+	}
+	class_dev_iter_exit(&iter);
+out:
+	if (last)
+		blkdev_put(last, FMODE_READ);
+	return next;
+}
+EXPORT_SYMBOL_GPL(next_bdev_of_type);
+
 /*
  * Disk events - monitor disk events like media change and eject request.
  */
@@ -1408,7 +1605,10 @@ static DEFINE_MUTEX(disk_events_mutex);
 static LIST_HEAD(disk_events);
 
 /* disable in-kernel polling by default */
-static unsigned long disk_events_dfl_poll_msecs	= 0;
+//ALPS00319570, CL955952 merged back, begin
+//static unsigned long disk_events_dfl_poll_msecs	= 0;    //original
+static unsigned long disk_events_dfl_poll_msecs	= 2000;
+//ALPS00319570, CL955952 merged back, end
 
 static unsigned long disk_events_poll_jiffies(struct gendisk *disk)
 {
@@ -1790,6 +1990,29 @@ static void disk_alloc_events(struct gendisk *disk)
 
 	disk->ev = ev;
 }
+
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+/*! Set polling interval.
+    @param disk points gendisk structure, use after calling add_disk()
+    @param msecs polling interval in milli seconds.
+*/
+int disk_set_poll_msecs(struct gendisk *disk, long msecs)
+{
+	struct disk_events *ev;
+
+	if (!disk) {
+		pr_err("%s: Null points gendisk.\n", __func__);
+		return -EINVAL;
+	}
+	ev = disk->ev;
+	if (!ev) {
+		pr_err("%s: Null points disk_events.\n", __func__);
+		return -EINVAL;
+	}
+	ev->poll_msecs = msecs;
+	return 0;
+}
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
 
 static void disk_add_events(struct gendisk *disk)
 {

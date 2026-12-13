@@ -1,12 +1,20 @@
 /*
+ * Copyright 2016,2017,2018 Sony Corporation
+ */
+/*
  *  linux/drivers/mmc/core/mmc_ops.h
  *
  *  Copyright 2006-2007 Pierre Ossman
+ *  Copyright (C) 2017 MediaTek Inc.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation; either version 2 of the License, or (at
  * your option) any later version.
+ */
+/*
+ * ChangeLog:
+ *   2015 changed by Sony Corporation
  */
 
 #include <linux/slab.h>
@@ -25,9 +33,15 @@
 
 static int _mmc_select_card(struct mmc_host *host, struct mmc_card *card)
 {
-	int err;
+	int err = 0;
 	struct mmc_command cmd = {0};
 
+#ifdef CONFIG_ARCH_MT8590_ICX
+    struct mmc_command retry_cmd = {0};
+    u32 status;
+    int retry_cnt = 0;
+#endif/*CONFIG_ARCH_MT8590_ICX*/
+    
 	BUG_ON(!host);
 
 	cmd.opcode = MMC_SELECT_CARD;
@@ -35,16 +49,54 @@ static int _mmc_select_card(struct mmc_host *host, struct mmc_card *card)
 	if (card) {
 		cmd.arg = card->rca << 16;
 		cmd.flags = MMC_RSP_R1 | MMC_CMD_AC;
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+		if (card->type == MMC_TYPE_MMC && host->select == cmd.arg)
+			return 0; /* through */
+#endif
 	} else {
 		cmd.arg = 0;
 		cmd.flags = MMC_RSP_NONE | MMC_CMD_AC;
 	}
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	host->select = cmd.arg;
+#endif /* CONFIG_MMC_MULTIPLE_CARDS */
 
+#ifdef CONFIG_ARCH_MT8590_ICX
+    //prepare retry cmd
+    retry_cmd.opcode = MMC_SELECT_CARD;
+    retry_cmd.arg = 0;
+    retry_cmd.flags = MMC_RSP_NONE | MMC_CMD_AC;
+
+    while(retry_cnt < MMC_CMD_RETRIES){
+        //CMD7  SELECT CARD
+        err = mmc_wait_for_cmd(host, &cmd, 0);
+        if (err) {
+            retry_cnt++;
+            
+            //CMD13 SEND_STATUS
+            err = mmc_send_status(card, &status);
+            if (err) {
+                return err;
+            }
+            //For Retry : CMD7  SELECT NONE CARD
+            err = mmc_wait_for_cmd(host, &retry_cmd, 0);
+        } else {
+            break;
+        }
+    }
+    
+    if(retry_cnt >= MMC_CMD_RETRIES){
+        return -EIO;
+    }
+    return 0;
+
+#else /*CONFIG_ARCH_MT8590_ICX*/
 	err = mmc_wait_for_cmd(host, &cmd, MMC_CMD_RETRIES);
 	if (err)
 		return err;
 
 	return 0;
+#endif/*CONFIG_ARCH_MT8590_ICX*/
 }
 
 int mmc_select_card(struct mmc_card *card)
@@ -77,6 +129,21 @@ int mmc_card_sleepawake(struct mmc_host *host, int sleep)
 	err = mmc_wait_for_cmd(host, &cmd, 0);
 	if (err)
 		return err;
+
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	if (host->card_num == 2) {
+		memset(&cmd, 0, sizeof(cmd));
+		cmd.opcode = MMC_SLEEP_AWAKE;
+		cmd.arg = host->card2->rca << 16;
+		if (sleep)
+			cmd.arg |= 1 << 15;
+
+		cmd.flags = MMC_RSP_R1B | MMC_CMD_AC;
+		err = mmc_wait_for_cmd(host, &cmd, 0);
+		if (err)
+			return err;
+	}
+#endif
 
 	/*
 	 * If the host does not wait while the card signals busy, then we will
@@ -259,6 +326,10 @@ mmc_send_cxd_data(struct mmc_card *card, struct mmc_host *host,
 	} else
 		data_buf = buf;
 
+#ifdef CONFIG_MMC_MULTIPLE_CARDS_CMD_SWITCH
+	mmc_select_card(card);
+#endif
+
 	mrq.cmd = &cmd;
 	mrq.data = &data;
 
@@ -365,6 +436,71 @@ int mmc_send_ext_csd(struct mmc_card *card, u8 *ext_csd)
 }
 EXPORT_SYMBOL_GPL(mmc_send_ext_csd);
 
+#ifdef CONFIG_ICX_MMC_BAD_BLOCK
+int mmc_gen_cmd(struct mmc_card *card, u32 arg, void *buf, unsigned len)
+{
+	struct mmc_request mrq = {NULL};
+	struct mmc_command cmd = {0};
+	struct mmc_data data = {0};
+	struct scatterlist sg;
+	void *data_buf;
+	int is_on_stack, err;
+
+	err = mmc_set_blocklen(card, len);
+	if (err)
+		return err;
+
+	is_on_stack = object_is_on_stack(buf);
+	if (is_on_stack) {
+		/*
+		 * dma onto stack is unsafe/nonportable, but callers to this
+		 * routine normally provide temporary on-stack buffers ...
+		 */
+		data_buf = kmalloc(len, GFP_KERNEL);
+		if (!data_buf)
+			return -ENOMEM;
+	} else
+		data_buf = buf;
+
+#ifdef CONFIG_MMC_MULTIPLE_CARDS_CMD_SWITCH
+	mmc_select_card(card);
+#endif
+
+	mrq.cmd = &cmd;
+	mrq.data = &data;
+
+	cmd.opcode = MMC_GEN_CMD;
+	cmd.arg = arg;
+
+	cmd.flags = MMC_RSP_SPI_R1 | MMC_RSP_R1 | MMC_CMD_ADTC;
+
+	data.blksz = len;
+	data.blocks = 1;
+	data.flags = (arg & 0x01) ? MMC_DATA_READ : MMC_DATA_WRITE;
+	data.sg = &sg;
+	data.sg_len = 1;
+
+	sg_init_one(&sg, data_buf, len);
+
+	mmc_set_data_timeout(&data, card);
+
+	mmc_wait_for_req(card->host, &mrq);
+
+	if (is_on_stack) {
+		memcpy(buf, data_buf, len);
+		kfree(data_buf);
+	}
+
+	if (cmd.error)
+		return cmd.error;
+	if (data.error)
+		return data.error;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mmc_gen_cmd);
+#endif /*CONFIG_ICX_MMC_BAD_BLOCK*/
+
 int mmc_spi_read_ocr(struct mmc_host *host, int highcap, u32 *ocrp)
 {
 	struct mmc_command cmd = {0};
@@ -446,8 +582,10 @@ int __mmc_switch(struct mmc_card *card, u8 set, u8 index, u8 value,
 		err = mmc_send_status(card, &status);
 		if (err)
 			return err;
-		if (card->host->caps & MMC_CAP_WAIT_WHILE_BUSY)
-			break;
+        //===ss6, bug, cmd6's status will be missed if set the WAIT_WHILE_BUSY flags 
+		//if (card->host->caps & MMC_CAP_WAIT_WHILE_BUSY)
+			//break;
+        //===
 		if (mmc_host_is_spi(card->host))
 			break;
 
@@ -494,7 +632,10 @@ int mmc_send_status(struct mmc_card *card, u32 *status)
 		cmd.arg = card->rca << 16;
 	cmd.flags = MMC_RSP_SPI_R2 | MMC_RSP_R1 | MMC_CMD_AC;
 
-	err = mmc_wait_for_cmd(card->host, &cmd, MMC_CMD_RETRIES);
+	if (card->hs400_tune_cmd_flag == true)
+		err = mmc_wait_for_cmd(card->host, &cmd, 0);
+	else
+		err = mmc_wait_for_cmd(card->host, &cmd, MMC_CMD_RETRIES);
 	if (err)
 		return err;
 
@@ -506,6 +647,7 @@ int mmc_send_status(struct mmc_card *card, u32 *status)
 
 	return 0;
 }
+EXPORT_SYMBOL_GPL(mmc_send_status);
 
 static int
 mmc_send_bus_test(struct mmc_card *card, struct mmc_host *host, u8 opcode,
@@ -638,3 +780,238 @@ int mmc_send_hpi_cmd(struct mmc_card *card, u32 *status)
 
 	return 0;
 }
+
+#ifdef CONFIG_MMC_SAMSUNG_SMART
+/*
+ * Vendor-specific Samsung BACK-DOOR command
+ */
+static int mmc_movi_vendor_cmd(struct mmc_card *card, unsigned int arg)
+{
+	struct mmc_command cmd;
+	int err;
+	u32 status;
+
+	/* CMD62 is vendor CMD, it's not defined in eMMC spec. */
+	cmd.opcode = 62;
+	cmd.flags = MMC_RSP_R1B | MMC_CMD_AC;
+	cmd.arg = arg;
+	cmd.error = 0;
+
+	err = mmc_wait_for_cmd(card->host, &cmd, 0);
+	if (err)
+		return err;
+
+	do {
+		err = mmc_send_status(card, &status);
+		if (err)
+			return err;
+		if (card->host->caps & MMC_CAP_WAIT_WHILE_BUSY)
+			break;
+		if (mmc_host_is_spi(card->host))
+			break;
+	} while (R1_CURRENT_STATE(status) == R1_STATE_PRG);
+
+	return err;
+}
+
+static int mmc_movi_read_cmd(struct mmc_card *card, u8 *buffer)
+{
+	struct mmc_command wcmd;
+	struct mmc_data wdata;
+	struct mmc_request brq;
+	struct scatterlist sg;
+
+	brq.cmd = &wcmd;
+	brq.data = &wdata;
+	brq.stop = NULL;
+	brq.sbc = NULL;
+
+	wcmd.opcode = MMC_READ_SINGLE_BLOCK;
+	wcmd.arg = 0;
+	wcmd.flags = MMC_RSP_SPI_R1 | MMC_RSP_R1 | MMC_CMD_ADTC;
+	wcmd.error = 0;
+	wcmd.retries = 0;
+	wdata.blksz = 512;
+	wdata.error = 0;
+	wdata.stop = NULL;
+	wdata.blocks = 1;
+	wdata.flags = MMC_DATA_READ;
+
+	wdata.sg = &sg;
+	wdata.sg_len = 1;
+
+	sg_init_one(&sg, buffer, 512);
+
+	mmc_set_data_timeout(&wdata, card);
+
+	mmc_wait_for_req(card->host, &brq);
+	if (wcmd.error)
+		return wcmd.error;
+	if (wdata.error)
+		return wdata.error;
+	return 0;
+}
+
+static int mmc_samsung_smart_read(struct mmc_card *card, u8 *rdblock)
+{
+	int err, errx;
+
+	/* enter vendor Smart Report mode */
+	err = mmc_movi_vendor_cmd(card, 0xEFAC62EC);
+	if (err) {
+		pr_err("Failed entering Smart Report mode(1, %d)\n", err);
+		return err;
+	}
+	err = mmc_movi_vendor_cmd(card, 0x0000CCEE);
+	if (err) {
+		pr_err("Failed entering Smart Report mode(2, %d)\n", err);
+		return err;
+	}
+
+	/* read Smart Report */
+	err = mmc_movi_read_cmd(card, rdblock);
+	if (err)
+		pr_err("Failed reading Smart Report(%d)\n", err);
+		/* Do NOT return yet; we must leave Smart Report mode.*/
+
+	/* exit vendor Smart Report mode */
+	errx = mmc_movi_vendor_cmd(card, 0xEFAC62EC);
+	if (errx)
+		pr_err("Failed exiting Smart Report mode(1, %d)\n", errx);
+	else {
+		errx = mmc_movi_vendor_cmd(card, 0x00DECCEE);
+		if (errx)
+			pr_err("Failed exiting Smart Report mode(2, %d)\n",
+									errx);
+	}
+	if (err)
+		return err;
+	return errx;
+}
+
+ssize_t mmc_samsung_smart_parse(u32 *report, char *for_sysfs)
+{
+	unsigned size = PAGE_SIZE;
+	unsigned wrote;
+	unsigned i;
+	u32 val;
+	char *str;
+	static const struct {
+		char *fmt;
+		unsigned val_index;
+	} to_output[] = {
+		{ "super block size              : %u\n", 1 },
+		{ "super page size               : %u\n", 2 },
+		{ "optimal write size            : %u\n", 3 },
+		{ "read reclaim count            : %u\n", 20 },
+		{ "optimal trim size             : %u\n", 21 },
+		{ "number of banks               : %u\n", 4 },
+		{ "initial bad blocks per bank   : %u",	  5 },
+		{ ",%u",				  8 },
+		{ ",%u",				  11 },
+		{ ",%u\n",				  14 },
+		{ "runtime bad blocks per bank   : %u",	  6 },
+		{ ",%u",				  9 },
+		{ ",%u",				  12 },
+		{ ",%u\n",				  15 },
+		{ "reserved blocks left per bank : %u",	  7 },
+		{ ",%u",				  10 },
+		{ ",%u",				  13 },
+		{ ",%u\n",				  16 },
+		{ "all erase counts (min,avg,max): %u",	  18 },
+		{ ",%u",				  19 },
+		{ ",%u\n",				  17 },
+		{ "SLC erase counts (min,avg,max): %u",	  31 },
+		{ ",%u",				  32 },
+		{ ",%u\n",				  30 },
+		{ "MLC erase counts (min,avg,max): %u",	  34 },
+		{ ",%u",				  35 },
+		{ ",%u\n",				  33 },
+	};
+
+	/* A version field just in case things change. */
+	wrote = scnprintf(for_sysfs, size,
+				"version                       : %u\n", 0);
+	size -= wrote;
+	for_sysfs += wrote;
+
+	/* The error mode. */
+	val = le32_to_cpu(report[0]);
+	switch (val) {
+	case 0xD2D2D2D2:
+		str = "Normal";
+		break;
+	case 0x5C5C5C5C:
+		str = "RuntimeFatalError";
+		break;
+	case 0xE1E1E1E1:
+		str = "MetaBrokenError";
+		break;
+	case 0x37373737:
+		str = "OpenFatalError";
+		val = 0; /* Remaining data is unreliable. */
+		break;
+	default:
+		str = "Invalid";
+		val = 0; /* Remaining data is unreliable. */
+		break;
+	}
+	wrote = scnprintf(for_sysfs, size,
+				"error mode                    : %s\n", str);
+	size -= wrote;
+	for_sysfs += wrote;
+	/* Exit if we can't rely on the remaining data. */
+	if (!val)
+		return PAGE_SIZE - size;
+
+	for (i = 0; i < ARRAY_SIZE(to_output); i++) {
+		wrote = scnprintf(for_sysfs, size, to_output[i].fmt,
+				  le32_to_cpu(report[to_output[i].val_index]));
+		size -= wrote;
+		for_sysfs += wrote;
+	}
+
+	return PAGE_SIZE - size;
+}
+
+ssize_t mmc_samsung_smart_handle(struct mmc_card *card, char *buf)
+{
+	int err;
+	u32 *buffer;
+	ssize_t len;
+
+	buffer = kmalloc(512, GFP_KERNEL);
+	if (!buffer) {
+		pr_err("Failed to alloc memory for Smart Report\n");
+		return 0;
+	}
+
+	mmc_claim_host(card->host);
+	err = mmc_samsung_smart_read(card, (u8 *)buffer);
+	mmc_release_host(card->host);
+
+	if (err)
+		len = 0;
+	else
+		len = mmc_samsung_smart_parse(buffer, buf);
+
+	kfree(buffer);
+	return len;
+}
+
+#ifdef CONFIG_AMAZON_METRICS_LOG
+int mmc_samsung_report(struct mmc_card *card, u8 *buf)
+{
+	int err;
+
+	mmc_claim_host(card->host);
+	err = mmc_samsung_smart_read(card, buf);
+	mmc_release_host(card->host);
+
+	if (err)
+		return err;
+
+	return 0;
+}
+#endif /* CONFIG_AMAZON_METRICS_LOG */
+#endif /* CONFIG_MMC_SAMSUNG_SMART */

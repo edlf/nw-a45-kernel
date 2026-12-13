@@ -1,4 +1,10 @@
 /*
+* Copyright (C) 2015 MediaTek Inc.
+* Modification based on code covered by the below mentioned copyright
+* and/or permission notice(s).
+*/
+
+/*
  *	X.25 Packet Layer release 002
  *
  *	This is ALPHA test software. This code may break your machine,

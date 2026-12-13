@@ -1,4 +1,13 @@
 /*
+ * Copyright 2016,2017 Sony Corporation
+ */
+/*
+* Copyright (C) 2015 MediaTek Inc.
+* Modification based on code covered by the below mentioned copyright
+* and/or permission notice(s).
+*/
+
+/*
  *   This program is free software; you can redistribute it and/or modify
  *   it under the terms of the GNU General Public License as published by
  *   the Free Software Foundation; either version 2 of the License, or
@@ -100,15 +109,56 @@ static struct audioformat *find_format(struct snd_usb_substream *subs)
 	int cur_attr = 0, attr;
 
 	list_for_each_entry(fp, &subs->fmt_list, list) {
+#ifndef CONFIG_ICX_SILENT_LOG
+		printk("[USB]-------found fp:0x%p ------------\n", fp);
+		printk("[USB]fp format:0x%llx need format:%llx\n",
+				fp->formats, pcm_format_to_bits(subs->pcm_format));
+#else
+		snd_printdd(KERN_DEBUG "[USB]-------found fp:0x%p ------------\n", fp);
+		snd_printdd(KERN_DEBUG "[USB]fp format:0x%llx need format:%llx\n",
+				fp->formats, pcm_format_to_bits(subs->pcm_format));
+#endif
 		if (!(fp->formats & pcm_format_to_bits(subs->pcm_format)))
 			continue;
+#ifndef CONFIG_ICX_SILENT_LOG
+		printk("[USB]fp channel:%d need channel:%d\n",
+				fp->channels, subs->channels);
+#else
+		snd_printdd(KERN_DEBUG "[USB]fp channel:%d need channel:%d\n",
+				fp->channels, subs->channels);
+#endif
 		if (fp->channels != subs->channels)
 			continue;
+#ifndef CONFIG_ICX_SILENT_LOG
+		printk("[USB]fp min rate:%d max rate:%d need rate:%d\n",
+				fp->rate_min, fp->rate_max, subs->cur_rate);
+#else
+		snd_printdd(KERN_DEBUG "[USB]fp min rate:%d max rate:%d need rate:%d\n",
+				fp->rate_min, fp->rate_max, subs->cur_rate);
+#endif
 		if (subs->cur_rate < fp->rate_min ||
 		    subs->cur_rate > fp->rate_max)
 			continue;
+#ifndef CONFIG_ICX_SILENT_LOG
+		printk("[USB]fp rate is continues:0x%x\n",
+				(fp->rates & SNDRV_PCM_RATE_CONTINUOUS));
+#else
+		snd_printdd(KERN_DEBUG "[USB]fp rate is continues:0x%x\n",
+				(fp->rates & SNDRV_PCM_RATE_CONTINUOUS));
+#endif
 		if (! (fp->rates & SNDRV_PCM_RATE_CONTINUOUS)) {
 			unsigned int i;
+#ifndef CONFIG_ICX_SILENT_LOG
+			for (i = 0; i < fp->nr_rates; i++)
+				printk("[USB]rate:%d\n",
+						fp->rate_table[i]);
+#else
+			printk(KERN_NOTICE "[USB]rate:");
+			for (i = 0; i < fp->nr_rates; i++){
+				printk(KERN_NOTICE "%d,",fp->rate_table[i]);
+			}
+			printk(KERN_NOTICE "\n");
+#endif
 			for (i = 0; i < fp->nr_rates; i++)
 				if (fp->rate_table[i] == subs->cur_rate)
 					break;
@@ -142,6 +192,13 @@ static struct audioformat *find_format(struct snd_usb_substream *subs)
 			}
 		}
 		/* find the format with the largest max. packet size */
+#ifndef CONFIG_ICX_SILENT_LOG
+		printk("[USB]fp maxp:%d found maxp:%d\n",
+						fp->maxpacksize, found->maxpacksize);
+#else
+		snd_printdd(KERN_DEBUG "[USB]fp maxp:%d found maxp:%d\n",
+						fp->maxpacksize, found->maxpacksize);
+#endif
 		if (fp->maxpacksize > found->maxpacksize) {
 			found = fp;
 			cur_attr = attr;
@@ -312,7 +369,7 @@ static int set_format(struct snd_usb_substream *subs, struct audioformat *fmt)
 	unsigned int ep, attr;
 	int is_playback = subs->direction == SNDRV_PCM_STREAM_PLAYBACK;
 	int err, implicit_fb = 0;
-
+	
 	iface = usb_ifnum_to_if(dev, fmt->iface);
 	if (WARN_ON(!iface))
 		return -EINVAL;
@@ -427,7 +484,6 @@ static int set_format(struct snd_usb_substream *subs, struct audioformat *fmt)
 
 		implicit_fb = (get_endpoint(alts, 1)->bmAttributes & USB_ENDPOINT_USAGE_MASK)
 				== USB_ENDPOINT_USAGE_IMPLICIT_FB;
-
 add_sync_ep:
 		subs->sync_endpoint = snd_usb_add_endpoint(subs->stream->chip,
 							   alts, ep, !subs->direction,
@@ -446,6 +502,7 @@ add_sync_ep:
 	subs->cur_audiofmt = fmt;
 
 	snd_usb_set_format_quirk(subs, fmt);
+	
 
 #if 0
 	printk(KERN_DEBUG
@@ -455,7 +512,6 @@ add_sync_ep:
 	       "  datapipe = 0x%0x, syncpipe = 0x%0x\n",
 	       subs->datapipe, subs->syncpipe);
 #endif
-
 	return 0;
 }
 
@@ -612,20 +668,36 @@ static int snd_usb_hw_params(struct snd_pcm_substream *substream,
 
 	ret = snd_pcm_lib_alloc_vmalloc_buffer(substream,
 					       params_buffer_bytes(hw_params));
-	if (ret < 0)
+	if (ret < 0){
+		printk("[USB]%s:%d err:%d\n", __FUNCTION__, __LINE__,
+				   ret);
 		return ret;
+	}
 
 	subs->pcm_format = params_format(hw_params);
 	subs->period_bytes = params_period_bytes(hw_params);
 	subs->channels = params_channels(hw_params);
 	subs->cur_rate = params_rate(hw_params);
-
 	fmt = find_format(subs);
+	#ifdef MTK_ADD_DSD_DOP_SUPPORT
+	printk("[USB]Set format: format = %#x, rate = %d, channels = %d\n",
+			   subs->pcm_format, subs->cur_rate, subs->channels);
+    if(fmt->dsd_dop_type & DOP_TYPE){
+        printk("[USB]%s:%d double cur_rate:%d to :%d\n", __FUNCTION__, __LINE__,
+            subs->cur_rate, (2*subs->cur_rate));
+        subs->cur_rate = subs->cur_rate*2;
+    }
+	#endif
 	if (!fmt) {
 		snd_printd(KERN_DEBUG "cannot set format: format = %#x, rate = %d, channels = %d\n",
 			   subs->pcm_format, subs->cur_rate, subs->channels);
 		return -EINVAL;
 	}
+
+#ifdef MTK_ADD_DSD_DOP_SUPPORT
+	substream->dsd_dop_type = fmt->dsd_dop_type;
+	substream->dsd_dop_select = fmt->dsd_dop_type;
+#endif	
 
 	down_read(&subs->stream->chip->shutdown_rwsem);
 	if (subs->stream->chip->shutdown)
@@ -676,6 +748,7 @@ static int snd_usb_pcm_prepare(struct snd_pcm_substream *substream)
 	struct usb_host_interface *alts;
 	struct usb_interface *iface;
 	int ret;
+
 
 	if (! subs->cur_audiofmt) {
 		snd_printk(KERN_ERR "usbaudio: no format is specified!\n");
@@ -732,8 +805,28 @@ static int snd_usb_pcm_prepare(struct snd_pcm_substream *substream)
 	/* for playback, submit the URBs now; otherwise, the first hwptr_done
 	 * updates for all URBs would happen at the same time when starting */
 	if (subs->direction == SNDRV_PCM_STREAM_PLAYBACK)
-		ret = start_endpoints(subs, true);
+	{	
+	#ifdef MTK_ADD_DSD_DOP_SUPPORT
+		if 	(substream->dsd_dop_type & DSD_TYPE_A){
+			int err;
+			struct usb_device *dev = subs->dev;
+			printk("[USB]%s:%d dev:0x%x iface:%d dsd_dop_type:0x%x\n", __FUNCTION__, __LINE__,
+					dev, 0, substream->dsd_dop_type);
+			err = usb_set_interface(dev, subs->interface, 0);
+			usleep_range(10000,10000); /* Must wait Vendor unique Command for Native */
+			err = usb_control_msg(dev, usb_sndctrlpipe(dev, 0),
+											0, 0x41, 1, subs->interface, NULL, 0, 1000);
+			if(err < 0){
+				printk("[USB]%s error msg:%d\n", __FUNCTION__, err);
+			}else{// support TYPEA DSD128
+				printk("[USB]%s send msg ok\n", __FUNCTION__);
+			}
+			err = usb_set_interface(dev, subs->interface, subs->altset_idx);
+		}
+	#endif	
 
+		ret = start_endpoints(subs, true);
+	}
  unlock:
 	up_read(&subs->stream->chip->shutdown_rwsem);
 	return ret;
@@ -1125,7 +1218,7 @@ static int snd_usb_pcm_open(struct snd_pcm_substream *substream, int direction)
 	/* initialize DSD/DOP context */
 	subs->dsd_dop.byte_idx = 0;
 	subs->dsd_dop.channel = 0;
-	subs->dsd_dop.marker = 1;
+	subs->dsd_dop.marker = 0;
 
 	return setup_hw_info(runtime, subs);
 }
@@ -1136,9 +1229,16 @@ static int snd_usb_pcm_close(struct snd_pcm_substream *substream, int direction)
 	struct snd_usb_substream *subs = &as->substream[direction];
 
 	stop_endpoints(subs, true);
-
+	
 	if (!as->chip->shutdown && subs->interface >= 0) {
 		usb_set_interface(subs->dev, subs->interface, 0);
+		#ifdef MTK_ADD_DSD_DOP_SUPPORT
+		if (substream->dsd_dop_type & DSD_TYPE_A){
+			printk("[USB]%s:%d send in-band command.\n", __FUNCTION__, __LINE__);
+			usb_control_msg(subs->dev, usb_sndctrlpipe(subs->dev, 0),
+				 							0, 0x41, 0, subs->interface, NULL, 0, 1000);
+	    }
+		#endif
 		subs->interface = -1;
 	}
 
@@ -1232,7 +1332,6 @@ static inline void fill_playback_urb_dsd_dop(struct snd_usb_substream *subs,
 	u8 *dst = urb->transfer_buffer;
 	u8 *src = runtime->dma_area;
 	u8 marker[] = { 0x05, 0xfa };
-
 	/*
 	 * The DSP DOP format defines a way to transport DSD samples over
 	 * normal PCM data endpoints. It requires stuffing of marker bytes
@@ -1248,14 +1347,21 @@ static inline void fill_playback_urb_dsd_dop(struct snd_usb_substream *subs,
 	 *   .....
 	 *
 	 */
-
 	while (bytes--) {
-		if (++subs->dsd_dop.byte_idx == 3) {
+		#ifdef MTK_ADD_DSD_DOP_SUPPORT
+		if(++subs->dsd_dop.byte_idx == 1){
+			//Extend U24 to U32
+			dst[dst_idx++] = 0x00;
+		}else
+		if (subs->dsd_dop.byte_idx == 4)
+		#else
+		if (++subs->dsd_dop.byte_idx == 3)
+		#endif
+		{
 			/* frame boundary? */
 			dst[dst_idx++] = marker[subs->dsd_dop.marker];
 			src_idx += 2;
 			subs->dsd_dop.byte_idx = 0;
-
 			if (++subs->dsd_dop.channel % runtime->channels == 0) {
 				/* alternate the marker */
 				subs->dsd_dop.marker++;
@@ -1264,7 +1370,11 @@ static inline void fill_playback_urb_dsd_dop(struct snd_usb_substream *subs,
 			}
 		} else {
 			/* stuff the DSD payload */
+			#ifdef MTK_ADD_DSD_DOP_SUPPORT
+			int idx = (src_idx + subs->dsd_dop.byte_idx - 2) % wrap;
+			#else
 			int idx = (src_idx + subs->dsd_dop.byte_idx - 1) % wrap;
+			#endif
 
 			if (subs->cur_audiofmt->dsd_bitrev)
 				dst[dst_idx++] = bitrev8(src[idx]);
@@ -1273,6 +1383,10 @@ static inline void fill_playback_urb_dsd_dop(struct snd_usb_substream *subs,
 
 			subs->hwptr_done++;
 		}
+	}
+	if(subs->dsd_dop.byte_idx != 0){
+		printk("[USB]%s:%d byte_idx:%d\n", __FUNCTION__, __LINE__,
+			subs->dsd_dop.byte_idx);
 	}
 }
 
@@ -1293,8 +1407,8 @@ static void prepare_playback_urb(struct snd_usb_substream *subs,
 	spin_lock_irqsave(&subs->lock, flags);
 	for (i = 0; i < ctx->packets; i++) {
 		if (ctx->packet_size[i])
-			counts = ctx->packet_size[i];
-		else
+            counts = ctx->packet_size[i];
+        else
 			counts = snd_usb_endpoint_next_packet_size(ep);
 
 		/* set up descriptor */
@@ -1332,9 +1446,13 @@ static void prepare_playback_urb(struct snd_usb_substream *subs,
 			break;
 	}
 	bytes = frames * ep->stride;
-
+	#ifdef MTK_ADD_DSD_DOP_SUPPORT
+	if (unlikely(subs->cur_audiofmt->dsd_dop))
+	#else
 	if (unlikely(subs->pcm_format == SNDRV_PCM_FORMAT_DSD_U16_LE &&
-		     subs->cur_audiofmt->dsd_dop)) {
+		     subs->cur_audiofmt->dsd_dop))
+	#endif
+	{
 		fill_playback_urb_dsd_dop(subs, urb, bytes);
 	} else if (unlikely(subs->pcm_format == SNDRV_PCM_FORMAT_DSD_U8 &&
 			   subs->cur_audiofmt->dsd_bitrev)) {

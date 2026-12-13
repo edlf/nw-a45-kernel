@@ -1,4 +1,7 @@
 /*
+ * Copyright 2017 Sony Corporation
+ */
+/*
  *  linux/drivers/mmc/core/mmc_ops.h
  *
  *  Copyright 2006-2007 Pierre Ossman
@@ -27,6 +30,9 @@ int mmc_spi_set_crc(struct mmc_host *host, int use_crc);
 int mmc_card_sleepawake(struct mmc_host *host, int sleep);
 int mmc_bus_test(struct mmc_card *card, u8 bus_width);
 int mmc_send_hpi_cmd(struct mmc_card *card, u32 *status);
+#ifdef CONFIG_ICX_MMC_BAD_BLOCK
+int mmc_gen_cmd(struct mmc_card *card, u32 arg, void *buf, unsigned len);
+#endif /*CONFIG_ICX_MMC_BAD_BLOCK*/
 
 #endif
 

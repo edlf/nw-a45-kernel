@@ -11,6 +11,7 @@
  * (C) Copyright Yggdrasil Computing, Inc. 2000
  *     (usb_device_id matching changes by Adam J. Richter)
  * (C) Copyright Greg Kroah-Hartman 2002-2003
+ * (C) Copyright Mediatek Inc. 2017
  *
  * NOTE! This is not actually a driver at all, rather this is
  * just a collection of helper routines that implement the
@@ -391,7 +392,10 @@ struct usb_device *usb_alloc_dev(struct usb_device *parent,
 	dev->lpm_disable_count = 1;
 	atomic_set(&dev->urbnum, 0);
 
-	INIT_LIST_HEAD(&dev->ep0.urb_list);
+	INIT_LIST_HEAD(&dev->ep0.urb_list);	
+#ifdef USB_HOST_QMU_ENABLE
+	INIT_LIST_HEAD(&dev->ep0.urb_going_list);
+#endif
 	dev->ep0.desc.bLength = USB_DT_ENDPOINT_SIZE;
 	dev->ep0.desc.bDescriptorType = USB_DT_ENDPOINT;
 	/* ep0 maxpacket comes later, from device descriptor */

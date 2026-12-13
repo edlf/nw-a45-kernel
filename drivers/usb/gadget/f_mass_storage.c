@@ -1,9 +1,14 @@
 /*
+ * Copyright 2016,2017 Sony Corporation
+ * File changed on 2016-01-20
+ */
+/*
  * f_mass_storage.c -- Mass Storage USB Composite Function
  *
  * Copyright (C) 2003-2008 Alan Stern
  * Copyright (C) 2009 Samsung Electronics
  *                    Author: Michal Nazarewicz <mina86@mina86.com>
+ * Copyright (C) 2017 Mediatek Inc.
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -218,6 +223,20 @@
 #include <linux/usb/gadget.h>
 #include <linux/usb/composite.h>
 
+#ifdef CONFIG_ARCH_MT8590_ICX
+#ifdef CONFIG_ENABLE_USBCONN
+#include <linux/icx_usbconn.h>
+#include <linux/icx_usbtrns.h>
+#endif /* CONFIG_ENABLE_USBCONN */
+#include <linux/icx_usbscsi.h>
+#ifdef CONFIG_ICX_NVP_WRAPPER
+#include <linux/icx_nvp.h>
+#endif /* CONFIG_ICX_NVP_WRAPPER */
+#ifdef CONFIG_ENABLE_CARDDET
+#include <mach/icx_carddet.h>
+#endif /* CONFIG_ENABLE_CARDDET */
+#endif /* CONFIG_ARCH_MT8590_ICX */
+
 #include "gadget_chips.h"
 
 
@@ -225,11 +244,18 @@
 
 #define FSG_DRIVER_DESC		"Mass Storage Function"
 #define FSG_DRIVER_VERSION	"2009/09/11"
+#define VDR_SC_DEV_REG      0xDD
+#define VDR_SC_DEV_PROP     0xFB
+#define VDR_SC_FW_UPGRADE   0xFC
 
 static const char fsg_string_interface[] = "Mass Storage";
 
 #include "storage_common.c"
 
+#ifdef CONFIG_ENABLE_USBCONN
+static struct fsg_common *ext_access;
+static void fsg_transfer_start_notify(struct fsg_common *common);
+#endif /* CONFIG_ENABLE_USBCONN */
 
 /*-------------------------------------------------------------------------*/
 
@@ -311,6 +337,15 @@ struct fsg_common {
 	char inquiry_string[8 + 16 + 4 + 1];
 
 	struct kref		ref;
+
+#ifdef MTK_BICR_SUPPORT
+	int  bicr;
+#endif
+#ifdef CONFIG_ENABLE_USBCONN
+	unsigned long		latest_access_time;
+	u8			notify_cmd_executing;
+#endif
+	void (*android_callback)(unsigned char);
 };
 
 struct fsg_config {
@@ -386,8 +421,85 @@ static void set_bulk_out_req_length(struct fsg_common *common,
 	if (rem > 0)
 		length += common->bulk_out_maxpacket - rem;
 	bh->outreq->length = length;
+	bh->outreq->short_not_ok = 1;
 }
 
+#ifdef CONFIG_ARCH_MT8590_ICX
+#ifdef CONFIG_ENABLE_USBCONN
+/* MSC callback set for connect notify driver */
+static void fsg_allow_acc(int status)
+{
+	return;
+}
+
+/* MSC callback set for transfer notify driver */
+static int fsg_get_access_lapsed_time(unsigned long *lapsed_time)
+{
+	unsigned long  crt_time = 0;
+
+	if (ext_access->notify_cmd_executing == true) {
+		*lapsed_time = 0;
+		return 0;
+	}
+
+	if (ext_access->latest_access_time == 0) {
+		*lapsed_time = 0;
+		return -1;
+	}
+
+	crt_time = jiffies;
+	if (crt_time >= ext_access->latest_access_time) {
+		*lapsed_time = crt_time - ext_access->latest_access_time;
+	} else {
+		*lapsed_time = crt_time + (MSC_MAX_JIFF_TIME - ext_access->latest_access_time) + 1;
+	}
+
+	return 0;
+}
+
+static void fsg_fsync_all(void)
+{
+	int ret, i;
+
+	for (i = 0; i < ext_access->nluns; ++i) {
+		ret = fsg_lun_fsync_sub(&ext_access->luns[i]);
+		if (ret != 0) {
+			ERROR(ext_access, "failed vfs_fsync(lun:%d/%d)\n",
+				   i, ext_access->nluns);
+		}
+	}
+}
+
+struct conn_to_msc_func fsg_conn_to_msc_func_tbl = {
+	.change_status = NULL
+};
+
+static struct msc_to_conn_func msc_to_conn_func_tbl = {
+	.allow_acc = fsg_allow_acc,
+};
+
+struct trns_to_msc_func fsg_trns_to_msc_func_tbl = {
+	.trns_start = NULL
+};
+
+static struct msc_to_trns_func msc_to_trns_func_tbl = {
+	.get_lapsed_time = fsg_get_access_lapsed_time,
+	.fsync_all = fsg_fsync_all,
+};
+#endif
+
+struct scsi_to_msc_func fsg_scsi_to_msc_func_tbl = {
+	.devinfo = NULL,
+	.devprop = NULL,
+	.devreg  = NULL,
+};
+
+#ifdef CONFIG_ENABLE_CARDDET
+static struct carddet_to_msc_func carddet_to_msc_func_tbl = {
+	.get_status = NULL,
+};
+#endif /* CONFIG_ENABLE_CARDDET */
+#endif
 
 /*-------------------------------------------------------------------------*/
 
@@ -405,7 +517,10 @@ static int fsg_set_halt(struct fsg_dev *fsg, struct usb_ep *ep)
 	return usb_ep_set_halt(ep);
 }
 
-
+static u16 get_be16(u8 *buf)
+{
+	return (u16)(((u16) buf[0] << 8) | ((u16) buf[1]));
+}
 /*-------------------------------------------------------------------------*/
 
 /* These routines may be called in process context or in_irq */
@@ -546,8 +661,19 @@ static int fsg_setup(struct usb_function *f,
 				w_length != 1)
 			return -EDOM;
 		VDBG(fsg, "get max LUN\n");
-		*(u8 *)req->buf = fsg->common->nluns - 1;
 
+#ifdef MTK_BICR_SUPPORT
+		if (fsg->common->bicr) {
+			/*When enable bicr, only share ONE LUN.*/
+			*(u8 *)req->buf = 0;
+		} else {
+		*(u8 *)req->buf = fsg->common->nluns - 1;
+		}
+#else
+		*(u8 *)req->buf = fsg->common->nluns - 1;
+#endif
+
+		INFO(fsg, "get max LUN = %d\n", *(u8 *)req->buf);
 		/* Respond with data/status */
 		req->length = min((u16)1, w_length);
 		return ep0_queue(fsg->common);
@@ -559,7 +685,6 @@ static int fsg_setup(struct usb_function *f,
 	     le16_to_cpu(ctrl->wValue), w_index, w_length);
 	return -EOPNOTSUPP;
 }
-
 
 /*-------------------------------------------------------------------------*/
 
@@ -637,6 +762,94 @@ static int sleep_thread(struct fsg_common *common)
 	return rc;
 }
 
+#ifdef CONFIG_ARCH_MT8590_ICX
+static int get_data_from_host(struct fsg_common *common, unsigned char *pOutBuf, unsigned int bufSize)
+{
+	struct fsg_lun		*curlun = common->curlun;
+	struct fsg_buffhd	*bh;
+	int	get_some_more;
+	u32	amount_left_to_req,amount_left_to_write;
+	unsigned int amount;
+	unsigned int total_written = 0;
+	int			 rc = 0;
+
+	if (bufSize > FSG_BUFLEN) {
+		printk(KERN_ERR "**** %s transfer data length Error! len=%d limit=%d\n",
+            __FUNCTION__, bufSize, FSG_BUFLEN);
+		curlun->sense_data = SS_INVALID_COMMAND;
+		return(-EINVAL);
+	}
+	get_some_more = 1;                             /* Transfer Need flag */
+	amount_left_to_req = amount_left_to_write = common->data_size_from_cmnd;
+	memset(pOutBuf, 0, bufSize);                   /* Initialize Biffer  */
+
+	while (amount_left_to_write > 0) {
+		/* Queue a request for more data from the host */
+		bh = common->next_buffhd_to_fill;
+		if (bh->state == BUF_STATE_EMPTY && get_some_more) {
+			amount = min(amount_left_to_req, FSG_BUFLEN);
+			if (amount == 0) {
+				get_some_more = 0;
+				continue;
+			}
+
+			/* Get the next buffer */
+			common->usb_amount_left -= amount;
+			amount_left_to_req   -= amount;
+			if (amount_left_to_req == 0) {
+				get_some_more = 0;
+			}
+
+			/* amount is always divisible by 512, hence by
+			 * the bulk-out maxpacket size */
+			bh->outreq->length = bh->bulk_out_intended_length = amount;
+			start_transfer(common->fsg, common->fsg->bulk_out, bh->outreq,
+                           &bh->outreq_busy, &bh->state);
+			common->next_buffhd_to_fill = bh->next;
+			continue;
+		}
+
+		bh = common->next_buffhd_to_drain;
+		if (bh->state == BUF_STATE_EMPTY && !get_some_more) {
+			break;			// We stopped early
+		}
+
+		/* Set the received data to OutBuffer */
+		if (bh->state == BUF_STATE_FULL) {
+			common->next_buffhd_to_drain = bh->next;
+			bh->state = BUF_STATE_EMPTY;
+
+			/* Did something go wrong with the transfer? */
+			if (bh->outreq->status != 0) {
+				curlun->sense_data = SS_COMMUNICATION_FAILURE;
+				curlun->sense_data_info = 0;
+				rc = -EINVAL;
+				break;
+			}
+
+			amount = bh->outreq->actual;
+			memcpy(pOutBuf + total_written, bh->buf, amount);
+			total_written += amount;
+			amount_left_to_write -= amount;
+			common->residue -= amount;
+
+			/* Did the host decide to stop early? */
+			if (bh->outreq->actual != bh->outreq->length) {
+				common->short_packet_received = 1;
+				break;
+			}
+			continue;
+		}
+
+		/* Wait for something to happen */
+		if ((rc = sleep_thread(common)) != 0) {
+			return rc;
+		}
+	}
+
+	return rc;
+}
+#endif /* def CONFIG_ARCH_MT8590_ICX */
 
 /*-------------------------------------------------------------------------*/
 
@@ -1214,6 +1427,8 @@ static int do_read_toc(struct fsg_common *common, struct fsg_buffhd *bh)
 	int		msf = common->cmnd[1] & 0x02;
 	int		start_track = common->cmnd[6];
 	u8		*buf = (u8 *)bh->buf;
+	u8		format;
+	int		ret;
 
 	if ((common->cmnd[1] & ~0x02) != 0 ||	/* Mask away MSF */
 			start_track > 1) {
@@ -1221,6 +1436,24 @@ static int do_read_toc(struct fsg_common *common, struct fsg_buffhd *bh)
 		return -EINVAL;
 	}
 
+	format = common->cmnd[2] & 0xf;
+	/*
+	* Check if CDB is old style SFF-8020i
+	* i.e. format is in 2 MSBs of byte 9
+	* Mac OS-X host sends us this.
+	*/
+
+	if (format == 0)
+		format = (common->cmnd[9] >> 6) & 0x3;
+
+	ret = fsg_get_toc(curlun, msf, format, buf);
+	if (ret < 0) {
+		curlun->sense_data = SS_INVALID_FIELD_IN_CDB;
+	}
+
+	return ret;
+
+#ifdef NEVER
 	memset(buf, 0, 20);
 	buf[1] = (20-2);		/* TOC data length */
 	buf[2] = 1;			/* First track number */
@@ -1233,6 +1466,7 @@ static int do_read_toc(struct fsg_common *common, struct fsg_buffhd *bh)
 	buf[14] = 0xAA;			/* Lead-out track number */
 	store_cdrom_address(&buf[16], msf, curlun->num_sectors);
 	return 20;
+#endif /* NEVER */
 }
 
 static int do_mode_sense(struct fsg_common *common, struct fsg_buffhd *bh)
@@ -1388,8 +1622,16 @@ static int do_prevent_allow(struct fsg_common *common)
 		curlun->sense_data = SS_INVALID_FIELD_IN_CDB;
 		return -EINVAL;
 	}
+	
+#if CONFIG_ARCH_MT8590_ICX
+	/* to prevent to remain UMS drive on Mac, after UMS disabled */
+	if (prevent != 0){
+		curlun->sense_data = SS_INVALID_FIELD_IN_CDB;
+		return -EINVAL;
+	}
+#endif
 
-	if (curlun->prevent_medium_removal && !prevent)
+	if (!curlun->nofua && curlun->prevent_medium_removal && !prevent)
 		fsg_lun_fsync_sub(curlun);
 	curlun->prevent_medium_removal = prevent;
 	return 0;
@@ -1422,6 +1664,133 @@ static int do_mode_select(struct fsg_common *common, struct fsg_buffhd *bh)
 	return -EINVAL;
 }
 
+#ifdef CONFIG_ARCH_MT8590_ICX
+#ifdef CONFIG_ENABLE_USBCONN
+static int do_fw_upgrade(struct fsg_common *common)
+{
+	struct fsg_lun	*curlun = common->curlun;
+
+	/* Signature Check */
+	if (strncmp(&common->cmnd[3], "dbmn", 4) != 0) {
+		ERROR(common, "[%s:%d]signature Error\n", __func__, __LINE__);
+		curlun->sense_data = SS_INVALID_COMMAND;
+		return -EINVAL;
+	}
+
+	/* Sync & Status update */
+	fsg_fsync_all();
+
+	/* Notice! APL */
+	if (fsg_conn_to_msc_func_tbl.change_status != NULL) {
+		fsg_conn_to_msc_func_tbl.change_status(USB_FW_UPDATE);
+	}
+
+	return 0;
+}
+#endif
+
+static int do_fw_devinfo(struct fsg_common *common, struct fsg_buffhd *bh)
+{
+	struct fsg_lun	*curlun = common->curlun;
+
+	curlun->sense_data = SS_INVALID_COMMAND;
+
+	/* Signature Check */
+	if (strncmp(&common->cmnd[3], "dbmn", 4) != 0) {
+		ERROR(common, "[%s:%d]signature Error\n", __func__, __LINE__);
+		return -EINVAL;
+	}
+
+	/* Get device info */
+	if (fsg_scsi_to_msc_func_tbl.devinfo) {
+		return fsg_scsi_to_msc_func_tbl.devinfo(common->cmnd, bh->buf, &curlun->sense_data);
+	}
+
+	return 0;
+}
+
+#ifdef CONFIG_ICX_NVP_WRAPPER
+static int do_get_model_info(struct fsg_common *common, struct fsg_buffhd *bh)
+{
+	struct fsg_lun	*curlun = common->curlun;
+	char *pData = bh->buf;
+
+	/* Signature Check */
+	if (strncmp(&common->cmnd[3], "dhp", 3) == 0) {
+		icx_nvp_read_data_wrapper(ICX_NVP_NODE_NO_SHP, (pData+ 0),  4);
+		icx_nvp_read_data_wrapper(ICX_NVP_NODE_NO_SPS, (pData+ 4),  4);
+		icx_nvp_read_data_wrapper(ICX_NVP_NODE_NO_MID, (pData+ 8),  8);
+		icx_nvp_read_data_wrapper(ICX_NVP_NODE_NO_FPI, (pData+16), 16);
+		icx_nvp_read_data_wrapper(ICX_NVP_NODE_NO_CLV, (pData+32),  4);
+	}
+	else {
+		ERROR(common, "[%s:%d]GET MODEL INFO Signature Error\n", __func__, __LINE__);
+		curlun->sense_data = SS_INVALID_COMMAND;
+		return -EINVAL;
+	}
+
+	return common->data_size_from_cmnd;
+}
+#endif /* CONFIG_ICX_NVP_WRAPPER */
+
+#ifdef CONFIG_ENABLE_CARDDET
+static int do_get_card_status(struct fsg_common *common, struct fsg_buffhd *bh)
+{
+	struct fsg_lun	*curlun = common->curlun;
+
+	if (!carddet_to_msc_func_tbl.get_status) {
+		ERROR(common, "[%s:%d]GET CARD STATUS Device Error\n", __func__, __LINE__);
+		curlun->sense_data = SS_INVALID_COMMAND;
+		return -ENODEV;
+	}
+	
+	/* Signature Check */
+	if (strncmp(&common->cmnd[3], "sdc", 3) == 0) {
+		if (carddet_to_msc_func_tbl.get_status() == ICX_CARDDET_STATE_REMOVED) {
+			memcpy(bh->buf, "none", 4);
+		}
+		else {
+			memcpy(bh->buf, "exst", 4);
+		}
+	}
+	else {
+		ERROR(common, "[%s:%d]GET CARD STATUS Signature Error\n", __func__, __LINE__);
+		curlun->sense_data = SS_INVALID_COMMAND;
+		return -EINVAL;
+	}
+
+	return common->data_size_from_cmnd;
+}
+#endif /* CONFIG_ENABLE_CARDDET */
+
+static int do_devprop(struct fsg_common *common, struct fsg_buffhd *bh)
+{
+	struct fsg_lun	*curlun = common->curlun;
+
+	curlun->sense_data = SS_INVALID_COMMAND;
+
+	/* Get device property */
+	if (fsg_scsi_to_msc_func_tbl.devprop) {
+		return fsg_scsi_to_msc_func_tbl.devprop(common->cmnd, bh->buf, &curlun->sense_data);
+	}
+
+	return 0;
+}
+
+static int do_devreg(struct fsg_common *common, struct fsg_buffhd *bh)
+{
+	struct fsg_lun	*curlun = common->curlun;
+
+	curlun->sense_data = SS_INVALID_COMMAND;
+
+	/* Get device property */
+	if (fsg_scsi_to_msc_func_tbl.devreg) {
+		return fsg_scsi_to_msc_func_tbl.devreg(common->cmnd, bh->buf, &curlun->sense_data);
+	}
+
+	return 0;
+}
+#endif
 
 /*-------------------------------------------------------------------------*/
 
@@ -1652,7 +2021,7 @@ static int send_status(struct fsg_common *common)
 		sd = SS_LOGICAL_UNIT_NOT_SUPPORTED;
 
 	if (common->phase_error) {
-		DBG(common, "sending phase-error status\n");
+		ERROR(common, "sending phase-error status\n");
 		status = US_BULK_STAT_PHASE;
 		sd = SS_INVALID_COMMAND;
 	} else if (sd != SS_NO_SENSE) {
@@ -1718,6 +2087,8 @@ static int check_command(struct fsg_common *common, int cmnd_size,
 		 * Carry out the command, but only transfer as much as
 		 * we are allowed.
 		 */
+		ERROR(common, "PHASE ERROR: data_size(%d) < data_size_from_cmnd(%d)\n",
+		    common->data_size, common->data_size_from_cmnd);
 		common->data_size_from_cmnd = common->data_size;
 		common->phase_error = 1;
 	}
@@ -1726,6 +2097,8 @@ static int check_command(struct fsg_common *common, int cmnd_size,
 
 	/* Conflicting data directions is a phase error */
 	if (common->data_dir != data_dir && common->data_size_from_cmnd > 0) {
+		ERROR(common, "PHASE ERROR: conflict data dir(%d,%d),data_size_from_cmnd(%d)\n",
+		    common->data_dir, data_dir, common->data_size_from_cmnd);
 		common->phase_error = 1;
 		return -EINVAL;
 	}
@@ -1813,6 +2186,16 @@ static int check_command(struct fsg_common *common, int cmnd_size,
 		return -EINVAL;
 	}
 
+#ifdef CONFIG_ARCH_MT8590_ICX
+    if ((common->cmnd[0] == VDR_SC_FW_UPGRADE) && (common->lun != 0)) {
+        if (curlun) {
+            curlun->sense_data = SS_LOGICAL_UNIT_NOT_SUPPORTED;
+        }
+        DBG(common, "unsupported LUN %u\n", common->lun);
+        return -EINVAL;
+    }
+#endif /* CONFIG_ARCH_MT8590_ICX */
+
 	return 0;
 }
 
@@ -1834,6 +2217,9 @@ static int do_scsi_command(struct fsg_common *common)
 	int			reply = -EINVAL;
 	int			i;
 	static char		unknown[16];
+#ifdef CONFIG_ENABLE_USBCONN
+	u8			cmd;
+#endif
 
 	dump_cdb(common);
 
@@ -1848,13 +2234,22 @@ static int do_scsi_command(struct fsg_common *common)
 	common->phase_error = 0;
 	common->short_packet_received = 0;
 
+#ifdef CONFIG_ENABLE_USBCONN
+	common->notify_cmd_executing = false;
+	cmd = common->cmnd[0];
+	if ((cmd == READ_6	|| cmd == READ_10  || cmd == READ_12  ||
+		 cmd == WRITE_6 || cmd == WRITE_10 || cmd == WRITE_12 ||
+		 cmd == VERIFY)) {
+		fsg_transfer_start_notify(common);
+	}
+#endif
 	down_read(&common->filesem);	/* We're using the backing file */
 	switch (common->cmnd[0]) {
 
 	case INQUIRY:
 		common->data_size_from_cmnd = common->cmnd[4];
 		reply = check_command(common, 6, DATA_DIR_TO_HOST,
-				      (1<<4), 0,
+				      (3<<3), 0,
 				      "INQUIRY");
 		if (reply == 0)
 			reply = do_inquiry(common, bh);
@@ -1967,7 +2362,7 @@ static int do_scsi_command(struct fsg_common *common)
 		common->data_size_from_cmnd =
 			get_unaligned_be16(&common->cmnd[7]);
 		reply = check_command(common, 10, DATA_DIR_TO_HOST,
-				      (7<<6) | (1<<1), 1,
+				      (0xf<<6) | (1<<1), 1,
 				      "READ TOC");
 		if (reply == 0)
 			reply = do_read_toc(common, bh);
@@ -2063,6 +2458,100 @@ static int do_scsi_command(struct fsg_common *common)
 			reply = do_write(common);
 		break;
 
+	case REZERO_UNIT:
+		printk("Get REZERO_UNIT command = %x\r\n", common->cmnd[1]);
+		if (common->cmnd[1] == 0xB)
+			common->android_callback(1);
+		else if (common->cmnd[1] == 0xD)
+			common->android_callback(2);
+		break;
+
+#ifdef CONFIG_ARCH_MT8590_ICX
+    case VDR_SC_FW_UPGRADE:
+        switch (common->cmnd[2]) {
+        case 0x04:  /* 2006.10.18 tag: DN:895 */
+            DBG(common, "VDR_SC_FW_UPGRADE\n");
+            common->data_size_from_cmnd = 0;
+            if ((reply = check_command(common, 12, DATA_DIR_NONE, (1<<2) | (0xf<<3), 0, "FW UPGRADE")) == 0) {
+#ifdef CONFIG_ENABLE_USBCONN
+                reply = do_fw_upgrade(common);
+#else /* CONFIG_ENABLE_USBCONN */
+			    reply = -EINVAL;
+#endif /* CONFIG_ENABLE_USBCONN */
+            }
+            break;
+        case 0x20:   /* Get DevInfo for FW Update */
+            /* 44 45 56 49 4e 46 4f 80 00 00 00 00 00 00 00 00     DEVINFO......... */
+            /* 53 4f 4e 59 20 20 20 20 4e 57 5a 2d 41 31 35 20     SONY    NWZ-A15  */
+            /* 20 20 20 20 20 20 20 20 31 2e 30 30 30 30 20 20             1.0000   */
+            /* 20 31 36 47 32 30 30 30 32 30 34 00 00 00 00 00      16G2000204..... */
+            /* 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00     ................ */
+            /* 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00     ................ */
+            /* 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00     ................ */
+            /* 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00     ................ */
+
+            common->data_size_from_cmnd = get_be16(&common->cmnd[7]);
+            if ((reply = check_command(common, 12, DATA_DIR_TO_HOST, 0x1FF, 0, "FW DEVINFO")) == 0) {
+                reply = do_fw_devinfo(common, bh);
+            }
+            break;
+#ifdef CONFIG_ICX_NVP_WRAPPER
+		case 0x44:	/* Get Model Info */
+			common->data_size_from_cmnd = 36;
+			if ((reply = check_command(common, 12, DATA_DIR_TO_HOST, (1<<2) | (0x7<<3), 0, "GET DEST HP")) == 0) {
+				reply = do_get_model_info(common, bh);
+			}
+			break;
+#endif /* CONFIG_ICX_NVP_WRAPPER */
+#ifdef CONFIG_ENABLE_CARDDET
+		case 0x53:	/* Get SD Status */
+			common->data_size_from_cmnd = 4;
+			if ((reply = check_command(common, 12, DATA_DIR_TO_HOST, (1<<2) | (0x7<<3), 0, "GET CARD STATUS")) == 0) {
+				reply = do_get_card_status(common, bh);
+			}
+			break;
+#endif /* CONFIG_ENABLE_CARDDET */
+        }
+        break;
+
+	case VDR_SC_DEV_PROP:
+        common->data_size_from_cmnd = (common->cmnd[1] & 0x1) ? common->cmnd[10] * 16 : common->cmnd[10];
+        if ((reply = check_command(common, 12, DATA_DIR_TO_HOST, 0x7FF, 0, "DEVPROP")) == 0) {
+			reply = do_devprop(common, bh);
+		}
+		break;
+	case VDR_SC_DEV_REG:
+        switch (common->cmnd[10]) {
+        case 0x12:
+            common->data_size_from_cmnd = get_be16(&common->cmnd[8]);
+            if ((reply = check_command(common, 12, DATA_DIR_TO_HOST, (0xf<<7), 0, "0xDD --- 0x12")) == 0) {
+				reply = do_devreg(common, bh);
+            }
+            break;
+        case 0x23:
+            common->data_size_from_cmnd = get_be16(&common->cmnd[8]);
+            if ((reply = check_command(common, 12, DATA_DIR_TO_HOST, (0xff<<4), 0, "0xDD --- 0x23")) == 0) {
+				reply = do_devreg(common, bh);
+            }
+            break;
+        case 0x24:
+            common->data_size_from_cmnd = get_be16(&common->cmnd[8]);
+            if ((reply = check_command(common, 12, DATA_DIR_FROM_HOST, (0xff<<4), 0, "0xDD --- 0x24")) == 0) {
+                unsigned char *dataBuf = bh->buf;
+                reply = get_data_from_host(common, dataBuf, common->data_size_from_cmnd);
+                if (reply == 0) {
+					reply = do_devreg(common, bh);
+                }
+            }
+            break;
+        default:
+            reply = -EINVAL; /* error: invalid command */
+            break;
+        }
+        break;
+		break;
+#endif /* CONFIG_ARCH_MT8590_ICX */
+
 	/*
 	 * Some mandatory commands that we recognize but don't implement.
 	 * They don't mean much in this setting.  It's left as an exercise
@@ -2082,12 +2571,20 @@ unknown_cmnd:
 		reply = check_command(common, common->cmnd_size,
 				      DATA_DIR_UNKNOWN, ~0, 0, unknown);
 		if (reply == 0) {
-			common->curlun->sense_data = SS_INVALID_COMMAND;
+			if (common->curlun)
+				common->curlun->sense_data = SS_INVALID_COMMAND;
 			reply = -EINVAL;
 		}
 		break;
 	}
 	up_read(&common->filesem);
+
+#ifdef CONFIG_ENABLE_USBCONN
+	if (common->notify_cmd_executing == true) {
+		common->notify_cmd_executing = false;
+		common->latest_access_time = jiffies;
+	}
+#endif
 
 	if (reply == -EINTR || signal_pending(current))
 		return -EINTR;
@@ -2143,7 +2640,7 @@ static int received_cbw(struct fsg_dev *fsg, struct fsg_buffhd *bh)
 	}
 
 	/* Is the CBW meaningful? */
-	if (cbw->Lun >= FSG_MAX_LUNS || cbw->Flags & ~US_BULK_FLAG_IN ||
+	if (cbw->Lun >= common->nluns || cbw->Flags & ~US_BULK_FLAG_IN ||
 			cbw->Length <= 0 || cbw->Length > MAX_COMMAND_SIZE) {
 		DBG(fsg, "non-meaningful CBW: lun = %u, flags = 0x%x, "
 				"cmdlen %u\n",
@@ -2260,10 +2757,12 @@ reset:
 		/* Disable the endpoints */
 		if (fsg->bulk_in_enabled) {
 			usb_ep_disable(fsg->bulk_in);
+			fsg->bulk_in->driver_data = NULL;
 			fsg->bulk_in_enabled = 0;
 		}
 		if (fsg->bulk_out_enabled) {
 			usb_ep_disable(fsg->bulk_out);
+			fsg->bulk_out->driver_data = NULL;
 			fsg->bulk_out_enabled = 0;
 		}
 
@@ -2655,6 +3154,13 @@ static struct fsg_common *fsg_common_init(struct fsg_common *common,
 	common->ep0 = gadget->ep0;
 	common->ep0req = cdev->req;
 	common->cdev = cdev;
+#ifdef MTK_BICR_SUPPORT
+	common->bicr = 0;
+#endif
+#ifdef CONFIG_ENABLE_USBCONN
+	common->latest_access_time = 0;
+	common->notify_cmd_executing = false;
+#endif
 
 	/* Maybe allocate device-global string IDs, and patch descriptors */
 	if (fsg_strings[FSG_STRING_INTERFACE].id == 0) {
@@ -2683,6 +3189,7 @@ static struct fsg_common *fsg_common_init(struct fsg_common *common,
 		curlun->ro = lcfg->cdrom || lcfg->ro;
 		curlun->initially_ro = curlun->ro;
 		curlun->removable = lcfg->removable;
+		curlun->nofua = lcfg->nofua;
 		curlun->dev.release = fsg_lun_release;
 		curlun->dev.parent = &gadget->dev;
 		/* curlun->dev.driver = &fsg_driver.driver; XXX */
@@ -2742,6 +3249,15 @@ buffhds_first_it:
 	bh->next = common->buffhds;
 
 	/* Prepare inquiryString */
+#ifdef CONFIG_ARCH_MT8590_ICX
+	memcpy(common->inquiry_string,      "SONY    ",          8);
+#ifdef CONFIG_ENABLE_ICX_USB_INQUIRY_STRING
+	memcpy(common->inquiry_string +  8, CONFIG_ICX_USB_INQUIRY_STRING, 16);
+#else
+	memcpy(common->inquiry_string +  8, "WALKMAN         ", 16);
+#endif /* CONFIG_ENABLE_ICX_USB_INQUIRY_STRING */
+	memcpy(common->inquiry_string + 24, "1.00",              4);
+#else /* CONFIG_ARCH_MT8590_ICX */
 	i = get_default_bcdDevice();
 	snprintf(common->inquiry_string, sizeof common->inquiry_string,
 		 "%-8s%-16s%04x", cfg->vendor_name ?: "Linux",
@@ -2750,6 +3266,7 @@ buffhds_first_it:
 				     ? "File-Stor Gadget"
 				     : "File-CD Gadget"),
 		 i);
+#endif /* CONFIG_ARCH_MT8590_ICX */
 
 	/*
 	 * Some peripheral controllers are known not to be able to
@@ -2774,7 +3291,7 @@ buffhds_first_it:
 
 	/* Information */
 	INFO(common, FSG_DRIVER_DESC ", version: " FSG_DRIVER_VERSION "\n");
-	INFO(common, "Number of LUNs=%d\n", common->nluns);
+	/* INFO(common, "Number of LUNs=%d\n", common->nluns); */
 
 	pathbuf = kmalloc(PATH_MAX, GFP_KERNEL);
 	for (i = 0, nluns = common->nluns, curlun = common->luns;
@@ -2800,6 +3317,9 @@ buffhds_first_it:
 
 	DBG(common, "I/O thread pid: %d\n", task_pid_nr(common->thread_task));
 
+#ifdef CONFIG_ENABLE_USBCONN
+	ext_access = common;
+#endif
 	wake_up_process(common->thread_task);
 
 	return common;
@@ -2982,6 +3502,17 @@ static int fsg_bind_config(struct usb_composite_dev *cdev,
 	return rc;
 }
 
+#ifdef CONFIG_ENABLE_USBCONN
+static void fsg_transfer_start_notify(struct fsg_common *common)
+{
+	if (fsg_trns_to_msc_func_tbl.trns_start != NULL) {
+		fsg_trns_to_msc_func_tbl.trns_start();
+		common->notify_cmd_executing = true;
+	} else {
+		ERROR(common, "not regist(%s:%d)\n", __func__, __LINE__);
+	}
+}
+#endif
 
 /************************* Module parameters *************************/
 
@@ -3071,3 +3602,47 @@ fsg_common_from_params(struct fsg_common *common,
 	fsg_config_from_params(&cfg, params);
 	return fsg_common_init(common, cdev, &cfg);
 }
+
+#ifdef CONFIG_ARCH_MT8590_ICX
+#ifdef CONFIG_ENABLE_USBCONN
+/* Bind usbconn and function */
+void msc_bind_usbconn(struct msc_to_conn_func *msc_func, struct conn_to_msc_func *conn_func)
+{
+	msc_func->allow_acc = msc_to_conn_func_tbl.allow_acc;
+
+	fsg_conn_to_msc_func_tbl = *conn_func;
+}
+EXPORT_SYMBOL(msc_bind_usbconn);
+
+/* Bind usbtrns and MSC function */
+void msc_bind_usbtrns(struct msc_to_trns_func *msc_func, struct trns_to_msc_func *trns_func)
+{
+	msc_func->get_lapsed_time = msc_to_trns_func_tbl.get_lapsed_time;
+	msc_func->fsync_all		  = msc_to_trns_func_tbl.fsync_all;
+
+	fsg_trns_to_msc_func_tbl = *trns_func;
+}
+EXPORT_SYMBOL(msc_bind_usbtrns);
+#endif
+
+/* Bind usbscsi and MSC function */
+void msc_bind_usbscsi(struct scsi_to_msc_func *scsi_func_table)
+{
+    if (scsi_func_table) {
+        fsg_scsi_to_msc_func_tbl = *scsi_func_table;
+    }
+}
+EXPORT_SYMBOL(msc_bind_usbscsi);
+
+#ifdef CONFIG_ENABLE_CARDDET
+/* Bind carddet and MSC function */
+void msc_bind_carddet(struct carddet_to_msc_func *carddet_func_table)
+{
+    if (carddet_func_table) {
+       carddet_to_msc_func_tbl = *carddet_func_table;
+    }
+}
+EXPORT_SYMBOL(msc_bind_carddet);
+#endif /* CONFIG_ENABLE_CARDDET */
+#endif
+

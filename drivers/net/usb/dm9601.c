@@ -1,4 +1,10 @@
 /*
+* Copyright (C) 2015 MediaTek Inc.
+* Modification based on code covered by the below mentioned copyright
+* and/or permission notice(s).
+*/
+
+/*
  * Davicom DM9601 USB 1.1 10/100Mbps ethernet devices
  *
  * Peter Korsgaard <jacmet@sunsite.dk>

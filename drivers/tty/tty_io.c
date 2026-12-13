@@ -1,4 +1,8 @@
 /*
+ * Copyright 2016 Sony Corporation
+ * File changed on 2016-01-20
+ */
+/*
  *  Copyright (C) 1991, 1992  Linus Torvalds
  */
 
@@ -1945,7 +1949,7 @@ static struct tty_driver *tty_lookup_driver(dev_t device, struct file *filp,
 			if (driver) {
 				/* Don't let /dev/console block */
 				filp->f_flags |= O_NONBLOCK;
-				*noctty = 1;
+				*noctty = 0;
 				break;
 			}
 		}

@@ -1,11 +1,23 @@
 /*
+ * Copyright 2016 Sony Corporation
+ * File changed on 2016-01-20
+ */
+/*
  * USB hub driver.
  *
  * (C) Copyright 1999 Linus Torvalds
  * (C) Copyright 1999 Johannes Erdfelt
  * (C) Copyright 1999 Gregory P. Smith
  * (C) Copyright 2001 Brad Hards (bhards@bigpond.net.au)
+ * Copyright 2015 Sony Corporation.
+ *  Author: Sony Corporation.
  *
+ */
+
+/*
+ * ChangeLog:
+ *   2015 changed by Sony Corporation
+ *     Add SONY sound platform features.
  */
 
 #include <linux/kernel.h>
@@ -32,7 +44,24 @@
 #include <asm/byteorder.h>
 
 #include "hub.h"
+#if defined(CONFIG_ARCH_MT8590_ICX) && defined(CONFIG_USB_STORAGE)
+extern struct mutex usbstor_mutex;
+#endif
 
+#if (defined(CONFIG_USB_MTK_DOUBLEHUB_THREAD) || defined(CONFIG_USB_MTK_DETECT))  
+#include <linux/io.h>
+#if (defined(CONFIG_MTK_USBFSH))
+#include "../host/usb11/mt8590/musbfsh_mt65xx.h"
+#endif
+
+#if (defined(CONFIG_USB_MTK_HDRC))
+#include <linux/musb/mtk_musb.h>
+#endif
+
+#if (defined(CONFIG_USB11_MTK_HDRC))
+#include <linux/musb11/mtk11_musb.h>
+#endif
+#endif
 /* if we are in debug mode, always announce new devices */
 #ifdef DEBUG
 #ifndef CONFIG_USB_ANNOUNCE_NEW_DEVICES
@@ -2201,6 +2230,26 @@ fail:
 	return err;
 }
 
+#if (defined(CONFIG_USB_MTK_DOUBLEHUB_THREAD) || defined(CONFIG_USB_MTK_DETECT))  
+struct usb_hcd *musb_to_mtkhcd(struct musb *musb)
+{
+	return container_of((void *)musb, struct usb_hcd, hcd_priv);
+}
+bool port0_poll_need = true;
+bool port1_poll_need = true;
+#if (defined(CONFIG_MTK_USBFSH))
+extern struct musbfsh *mtk_musb11fsh;
+#endif
+
+#if (defined(CONFIG_USB_MTK_HDRC))
+extern struct musb *mtk_musb;
+#endif
+
+#if (defined(CONFIG_USB11_MTK_HDRC))
+extern struct musb *mtk_musb11;
+#endif
+
+#endif
 
 /**
  * usb_enumerate_device - Read device configs/intfs/otg (usbcore-internal)
@@ -2217,7 +2266,17 @@ fail:
 static int usb_enumerate_device(struct usb_device *udev)
 {
 	int err;
-
+#if (defined(CONFIG_USB_MTK_DOUBLEHUB_THREAD) || defined(CONFIG_USB_MTK_DETECT))  
+	struct usb_hcd *musb_hcd = NULL;
+	struct usb_device *root_hub = NULL;
+#if (defined(CONFIG_USB_MTK_HDRC))
+	struct usb_hub *port0_root_hub = NULL;
+#endif
+#if ((defined(CONFIG_USB11_MTK_HDRC))|| (defined(CONFIG_MTK_USBFSH)))
+	struct usb_hub *port1_root_hub = NULL;
+#endif
+	printk("usb_enumerate_device %s %d\n",__func__,__LINE__);
+#endif
 	if (udev->config == NULL) {
 		err = usb_get_configuration(udev);
 		if (err < 0) {
@@ -2238,6 +2297,89 @@ static int usb_enumerate_device(struct usb_device *udev)
 		udev->manufacturer = usb_cache_string(udev,
 						      udev->descriptor.iManufacturer);
 		udev->serial = usb_cache_string(udev, udev->descriptor.iSerialNumber);
+#if (defined(CONFIG_USB_MTK_DOUBLEHUB_THREAD) || defined(CONFIG_USB_MTK_DETECT))  
+#if (defined(CONFIG_USB_MTK_HDRC))
+		if(udev->parent != NULL){
+			/* get port0 root hub */
+			musb_hcd = musb_to_mtkhcd(mtk_musb);
+			root_hub = musb_hcd->self.root_hub;
+			port0_root_hub = usb_hub_to_struct_hub(root_hub);
+			
+			if(port0_root_hub != NULL && port0_root_hub->ports[0]->child != NULL){
+				/*device is a hub, polling thread will always open*/
+				if(port0_root_hub->ports[0]->child->descriptor.bDeviceClass == 0x09){
+					printk("device is a hub,polling thread will always open %s %d\n",__func__,__LINE__);
+					port0_poll_need = true;
+				}else{
+					if(((udev->config->desc.bMaxPower)*2)>400){/* device maximum power consumption */
+						printk("port0 %s %d maxpower = %d\n",__func__,__LINE__,((udev->config->desc.bMaxPower)*2));
+						port0_poll_need = true;
+					}else{
+						USBPHY_CLR8(0x19, 0x20);
+						USBPHY_SET8(0x19, 0x30);
+						port0_poll_need = false;
+						printk("port0 open hw disconnect compare %s %d maxpower = %d 0x19:0x%x\n",
+							__func__,__LINE__,((udev->config->desc.bMaxPower)*2),USBPHY_READ8(0x19));
+					}
+				}
+			}
+		}
+#endif
+#if (defined(CONFIG_MTK_USBFSH))
+		if(udev->parent != NULL){
+			/* get port1 root hub */
+			musb_hcd = musb_to_mtkhcd((struct musb *)mtk_musb11fsh);
+			root_hub = musb_hcd->self.root_hub;
+			port1_root_hub = usb_hub_to_struct_hub(root_hub);
+
+			if(port1_root_hub != NULL && port1_root_hub->ports[0]->child != NULL){
+				/*device is a hub, polling thread will always open*/
+				if(port1_root_hub->ports[0]->child->descriptor.bDeviceClass == 0x09){
+					printk("device is a hub,polling thread will always open %s %d \n",__func__,__LINE__);
+					port1_poll_need = true;
+				}else{				
+					if(((udev->config->desc.bMaxPower)*2)>400){/* device maximum power consumption */
+						printk("port1 %s %d maxpower = %d\n",__func__,__LINE__,((udev->config->desc.bMaxPower)*2));
+						port1_poll_need = true;
+					}else{
+						USB11PHY_CLR8(0x19, 0x20);
+						USB11PHY_SET8(0x19, 0x30);
+						port1_poll_need = false;
+						printk("port1  open hw disconnect compare %s %d maxpower = %d 0x19:0x%x\n",
+							__func__,__LINE__,((udev->config->desc.bMaxPower)*2),USB11PHY_READ8(0x19));
+					}
+				}
+			}
+		}
+#endif
+#if (defined(CONFIG_USB11_MTK_HDRC))
+		if(udev->parent != NULL){
+			/* get port1 root hub */
+			musb_hcd = musb_to_mtkhcd(mtk_musb11);
+			root_hub = musb_hcd->self.root_hub;
+			port1_root_hub = usb_hub_to_struct_hub(root_hub);
+
+			if(port1_root_hub != NULL && port1_root_hub->ports[0]->child != NULL){
+				/*device is a hub, polling thread will always open*/
+				if(port1_root_hub->ports[0]->child->descriptor.bDeviceClass == 0x09){
+					printk("device is a hub, polling thread will always open %s %d\n",__func__,__LINE__);
+					port1_poll_need = true;
+				}else{
+					if(((udev->config->desc.bMaxPower)*2)>400){/* device maximum power consumption */
+						printk("port1 %s %d maxpower = %d\n",__func__,__LINE__,((udev->config->desc.bMaxPower)*2));
+						port1_poll_need = true;
+					}else{
+						USB11PHY_CLR8(0x19, 0x20);
+						USB11PHY_SET8(0x19, 0x30);
+						port1_poll_need = false;
+						printk("port1  open hw disconnect compare %s %d maxpower = %d 0x19:0x%x\n",
+							__func__,__LINE__,((udev->config->desc.bMaxPower)*2),USB11PHY_READ8(0x19));
+					}
+				}
+			}
+		}
+#endif
+#endif
 	}
 	err = usb_enumerate_device_otg(udev);
 	if (err < 0)
@@ -3955,6 +4097,62 @@ static int hub_set_address(struct usb_device *udev, int devnum)
 	return retval;
 }
 
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+
+static const char	event_usb_control_reset[] =      "BUS_RESET";
+static const char	event_usb_control_disable[] =    "PORT_DISABLE";	/*!< longest USB_CONTROL value. */
+static const char	event_usb_control_new_device[] = "NEW_DEVICE";
+
+int usb_hub_port_control_uevent(struct usb_device *hdev, int port1, const char *control)
+{	struct device	*dev;
+
+	const char var_usb_control_reset[]="USB_CONTROL=%s";
+	const char var_usb_port1[]="USB_PORT1=%d";
+
+#define HUB_PORT_INIT_RESET_EVENT_CONTROL		(0)
+#define HUB_PORT_INIT_RESET_EVENT_PORT1			(1)
+#define HUB_PORT_INIT_RESET_EVENT_NULL			(2)
+#define HUB_PORT_INIT_RESET_EVENT_NUMS			(3)
+
+	struct env_vars {
+		char	control[sizeof(var_usb_control_reset) + sizeof(event_usb_control_disable) + /* gap */ 16];
+		char	port1[sizeof(var_usb_port1) + sizeof(int)*3];
+		char	*envp[HUB_PORT_INIT_RESET_EVENT_NUMS];
+	};
+
+	struct	env_vars	*temp;
+	int	result;
+	int	ret;
+
+	result = 0;
+
+	if (hdev == NULL) {
+		pr_err("%s: No USB device pointer.\n", __func__);
+		return -ENODEV;
+	}
+	dev = &(hdev->dev);
+	temp = (struct env_vars*)kzalloc(sizeof(*temp), GFP_KERNEL);
+	if (temp == NULL) {
+		dev_err(dev, "Not enough memory to build not_match uevent message.\n");
+		return -ENOMEM;
+	}
+	snprintf(&(temp->control[0]), sizeof(temp->control), var_usb_control_reset, control);
+	snprintf(&(temp->port1[0]),   sizeof(temp->port1),   var_usb_port1,         port1);
+	/* build envp table. */
+	temp->envp[HUB_PORT_INIT_RESET_EVENT_CONTROL] = &(temp->control[0]);
+	temp->envp[HUB_PORT_INIT_RESET_EVENT_PORT1] =   &(temp->port1[0]);
+	temp->envp[HUB_PORT_INIT_RESET_EVENT_NULL] =    NULL;
+	ret = kobject_uevent_env(&(dev->kobj), KOBJ_CHANGE, temp->envp);
+	if (ret != 0) {
+		dev_err(dev, "Not enough memory to send not_match_uevent. ret=%d\n", ret);
+		result = ret;
+	}
+	kfree(temp);
+	return result;
+}
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX) */
+
+
 /* Reset device, (re)assign address, get device descriptor.
  * Device connection must be stable, no more debouncing needed.
  * Returns device in USB_STATE_ADDRESS, except on error.
@@ -3964,11 +4162,12 @@ static int hub_set_address(struct usb_device *udev, int devnum)
  * newly detected device that is not accessible through any global
  * pointers, it's not necessary to lock the device.
  */
+static DEFINE_MUTEX(usb_address0_mutex);
 static int
 hub_port_init (struct usb_hub *hub, struct usb_device *udev, int port1,
 		int retry_counter)
 {
-	static DEFINE_MUTEX(usb_address0_mutex);
+	//static DEFINE_MUTEX(usb_address0_mutex);
 
 	struct usb_device	*hdev = hub->hdev;
 	struct usb_hcd		*hcd = bus_to_hcd(hdev->bus);
@@ -4466,6 +4665,13 @@ static void hub_port_connect_change(struct usb_hub *hub, int port1,
 		else
 			udev->speed = USB_SPEED_UNKNOWN;
 
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+		/* always do */ {
+			if (i == 0) {
+				usb_hub_port_control_uevent(hdev, port1, event_usb_control_reset);
+			}
+		}
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
 		choose_devnum(udev);
 		if (udev->devnum <= 0) {
 			status = -ENOTCONN;	/* Don't retry */
@@ -4548,6 +4754,11 @@ static void hub_port_connect_change(struct usb_hub *hub, int port1,
 		if (status)
 			goto loop_disable;
 
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+		/* always do */ {
+			usb_hub_port_control_uevent(hdev, port1, event_usb_control_new_device);
+		}
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
 		status = hub_power_remaining(hub);
 		if (status)
 			dev_dbg(hub_dev, "%dmA power budget left\n", status);
@@ -4573,6 +4784,11 @@ loop:
 	}
  
 done:
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+	/* always do */ {
+		usb_hub_port_control_uevent(hdev, port1, event_usb_control_disable);
+	}
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
 	hub_port_disable(hub, port1, 1);
 	if (hcd->driver->relinquish_port && !hub->hdev->parent)
 		hcd->driver->relinquish_port(hcd, port1);
@@ -4894,6 +5110,184 @@ static int hub_thread(void *__unused)
 	return 0;
 }
 
+#if (defined(CONFIG_USB_MTK_DOUBLEHUB_THREAD) || defined(CONFIG_USB_MTK_DETECT))  
+extern bool port0_qmu_stop;
+extern bool port1_qmu_stop;
+#if (defined(CONFIG_USB_MTK_HDRC) || defined(CONFIG_MTK_USBFSH) || defined(CONFIG_USB11_MTK_HDRC)) 
+#define POLL_DISC_THREAD 1
+#else
+#define POLL_DISC_THREAD 0
+#endif
+#if POLL_DISC_THREAD //modify [HUB]
+//#include "../host/usb11/mt8590/musbfsh_core.h"
+#if 0
+#if (defined(CONFIG_MTK_USBFSH))
+extern struct musbfsh *mtk_musb11fsh;
+#endif
+
+#if (defined(CONFIG_USB_MTK_HDRC))
+extern struct musb *mtk_musb;
+#endif
+
+#if (defined(CONFIG_USB11_MTK_HDRC))
+extern struct musb *mtk_musb11;
+#endif
+#endif
+extern bool musb_is_host(void);
+
+#include <linux/usb/hcd.h>
+#include <linux/usb.h>
+#include <linux/spinlock.h>
+#include <linux/musb/musb_core.h>
+//#include <../host/usb11/mt8590/musbfsh_core.h>
+static struct task_struct *khubd_poll_discnt;
+#if 0
+struct usb_hcd *musb_to_mtkhcd(struct musb *musb)
+{
+	return container_of((void *)musb, struct usb_hcd, hcd_priv);
+}
+#endif
+static int hub_poll_discnt_thread(void *__unused)
+{
+	/* khubd needs to be freezable to avoid intefering with USB-PERSIST
+	 * port handover.  Otherwise it might see that a full-speed device
+	 * was gone before the EHCI controller had handed its port over to
+	 * the companion full-speed controller.
+	 */
+	int retval;
+	struct usb_hcd *musb_hcd = NULL;
+	struct usb_device *root_hub = NULL;
+	struct usb_device *port0_udev = NULL;
+	struct usb_device *port1_udev = NULL;
+	struct usb_hub *port0_root_hub = NULL;
+	struct usb_hub *port1_root_hub = NULL;
+	char buf[512];
+	unsigned long flags;
+	
+	/* wait host controller register read*/
+	msleep(10000);
+	printk("[HUB]:thread msleep(100)\n");
+	
+#if (defined(CONFIG_USB_MTK_HDRC))
+	/* get port1 root hub */
+	musb_hcd = musb_to_mtkhcd(mtk_musb);
+	root_hub = musb_hcd->self.root_hub;
+	port0_root_hub = usb_hub_to_struct_hub(root_hub);
+#endif
+#if (defined(CONFIG_USB11_MTK_HDRC))
+	/* get port0 root hub */
+	musb_hcd = musb_to_mtkhcd(mtk_musb11);
+	root_hub = musb_hcd->self.root_hub;
+	port1_root_hub = usb_hub_to_struct_hub(root_hub);
+#endif
+#if (defined(CONFIG_MTK_USBFSH))
+	/* get port1 root hub */
+	musb_hcd = musb_to_mtkhcd((struct musb *)mtk_musb11fsh);
+	root_hub = musb_hcd->self.root_hub;
+	port1_root_hub = usb_hub_to_struct_hub(root_hub);
+#endif
+
+	if(!port0_root_hub && !port1_root_hub)
+		return 0;
+	
+	do {
+#if (defined(CONFIG_USB_MTK_HDRC)) 
+		if (port0_root_hub != NULL){
+			if(mtk_musb->is_host) {
+				port0_udev = port0_root_hub->ports[0]->child;
+				
+				if ((port0_udev != NULL)&&(port0_udev->speed == USB_SPEED_HIGH))   /*need wakeup mechnism*/
+				{		
+					if(port0_poll_need == true){
+						/* there's always [9.4.3] a device descriptor [9.6.1] */
+						mutex_lock(&usb_address0_mutex);
+						retval = usb_get_descriptor(port0_udev, USB_DT_DEVICE, 0,
+								buf, sizeof port0_udev->descriptor);
+						mutex_unlock(&usb_address0_mutex);
+						if(retval == (-EPROTO))
+						{
+							printk(KERN_ERR "port0 device remove\n");
+							retval = usb_reset_and_verify_device(port0_udev);
+							if(0 != retval)
+								printk(KERN_ERR "port0 usb_reset_device retval:%d\n", retval);
+				 		}
+				 		else
+						port0_qmu_stop = false;
+			 		}
+				}
+			}
+		}
+#endif
+#if (defined(CONFIG_USB11_MTK_HDRC)) 
+		if (port1_root_hub != NULL){
+			if(mtk_musb11->is_host) {
+				port1_udev = port1_root_hub->ports[0]->child;
+				
+				if ((port1_udev != NULL)&&(port1_udev->speed == USB_SPEED_HIGH))   /*need wakeup mechnism*/
+				{		
+					if(port1_poll_need == true){
+						/* there's always [9.4.3] a device descriptor [9.6.1] */
+						mutex_lock(&usb_address0_mutex);
+#if defined(CONFIG_ARCH_MT8590_ICX) && defined(CONFIG_USB_STORAGE)
+						if (mutex_trylock(&usbstor_mutex)) {
+							retval = usb_get_descriptor(port1_udev, USB_DT_DEVICE, 0,
+									buf, sizeof port1_udev->descriptor);
+							mutex_unlock(&usbstor_mutex);
+						}
+						else {
+							/* Skip get_descriptor while usb-storage thread is awakened. */
+							retval = 0;
+						}
+#else
+						retval = usb_get_descriptor(port1_udev, USB_DT_DEVICE, 0,
+								buf, sizeof port1_udev->descriptor);
+#endif
+						mutex_unlock(&usb_address0_mutex);
+						if(retval == (-EPROTO))
+						{
+							printk(KERN_ERR "port1 device remove\n");
+							retval = usb_reset_and_verify_device(port1_udev);
+							if(0 != retval)
+								printk(KERN_ERR "port1 usb_reset_device retval:%d\n", retval);
+				 		}
+					else
+						port1_qmu_stop = false;
+			 		}
+				}
+			}
+		}
+#endif		
+#if (defined(CONFIG_MTK_USBFSH)) 
+		if (port1_root_hub != NULL){
+			port1_udev = port1_root_hub->ports[0]->child;
+			if ((port1_udev != NULL)&&(port1_udev->speed == USB_SPEED_HIGH))   /*need wakeup mechnism*/
+			{		
+				if(port1_poll_need == true){
+					/* there's always [9.4.3] a device descriptor [9.6.1] */
+					mutex_lock(&usb_address0_mutex);
+					retval = usb_get_descriptor(port1_udev, USB_DT_DEVICE, 0,
+							buf, sizeof port1_udev->descriptor);
+					mutex_unlock(&usb_address0_mutex);
+					if(retval == (-EPROTO))
+					{
+						printk(KERN_ERR "device remove\n");
+						retval = usb_reset_and_verify_device(port1_udev);
+						if(0 != retval)
+							printk(KERN_ERR "port1 usb_reset_device retval:%d\n", retval);
+		 			}
+		 		}	
+			}
+		}
+#endif
+		msleep(100);
+	} while (1);
+
+	printk(KERN_ERR "%s: hub_poll_discnt_thread exit\n", usbcore_name);
+	return 0;
+}
+#endif
+#endif
+
 static const struct usb_device_id hub_id_table[] = {
     { .match_flags = USB_DEVICE_ID_MATCH_VENDOR
 	           | USB_DEVICE_ID_MATCH_INT_CLASS,
@@ -4932,8 +5326,16 @@ int usb_hub_init(void)
 	}
 
 	khubd_task = kthread_run(hub_thread, NULL, "khubd");
-	if (!IS_ERR(khubd_task))
+#if POLL_DISC_THREAD //modify [HUB]
+	khubd_poll_discnt = kthread_run(hub_poll_discnt_thread, NULL, "khubd_poll");
+	if ((!IS_ERR(khubd_task)) && (!IS_ERR(khubd_poll_discnt)))	{
 		return 0;
+	}
+#else
+	if (!IS_ERR(khubd_task)){
+		return 0;
+	}
+#endif
 
 	/* Fall through if kernel_thread failed */
 	usb_deregister(&hub_driver);
@@ -4945,6 +5347,9 @@ int usb_hub_init(void)
 void usb_hub_cleanup(void)
 {
 	kthread_stop(khubd_task);
+#if POLL_DISC_THREAD //modify [HUB]
+	kthread_stop(khubd_poll_discnt);
+#endif
 
 	/*
 	 * Hub resources are freed for us by usb_deregister. It calls

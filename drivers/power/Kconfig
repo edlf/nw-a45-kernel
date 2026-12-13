@@ -362,6 +362,62 @@ config BATTERY_GOLDFISH
 	  Say Y to enable support for the battery and AC power in the
 	  Goldfish emulator.
 
+config ICX_PM_HELPER
+	tristate "ICX OM helper driver"
+	depends on ARCH_MT8590_ICX
+	default y
+	help
+	  Say Y to enable SONY ICX platform power management helper driver.
+
+config CHARGER_BQ24262_WMPORT
+	tristate "BQ24262 battery charger with WM-PORT driver."
+	depends on ARCH_MT8590_ICX
+	default n
+	help
+	  Say Y to enable SONY ICX platform BQ24262 battery charger with WM-PORT.
+
+config BQ24262_DC_OFF_CONTROL
+	bool "DC off control at BQ24262 WM-PORT driver."
+	depends on CHARGER_BQ24262_WMPORT
+	default n
+	help
+	  Say Y to enable DC off control at BQ24262 WM-PORT driver.
+
+config BQ24262_THERMAL_ERROR_OUT
+	bool "Notify thermal error at BQ24262 WM-PORT driver to HW."
+	depends on CHARGER_BQ24262_WMPORT
+	default n
+	help
+	  Say Y to enable to notify thermal error at BQ24262 WM-PORT driver to HW.
+
+config BQ24262_USB_TYPEC
+	bool "USB type-C control on BQ24262 with WM-PORT driver."
+	depends on CHARGER_BQ24262_WMPORT && (SONY_FUSB301A || SONY_FUSB303D)
+	default n
+	help
+	  Say Y to enable USB type-C control on BQ24262 with WM-PORT driver.
+
+config BQ24262_EXTERNAL_GAUGE
+	bool "external gauge feature on BQ24262 with WM-PORT driver."
+	depends on CHARGER_BQ24262_WMPORT
+	default n
+	help
+	  Say Y to enable external gauge feature on BQ24262 with WM-PORT driver.
+
+config GAUGE_SONY_MAX1704X
+	bool "MAX1704X battery gauge driver."
+	depends on ARCH_MT8590_ICX
+	default n
+	help
+	  Say Y to enable SONY MAX1704X battery gauge driver.
+
+config CHARGER_SONY_LT3650
+	bool "LT3650 battery charger driver."
+	depends on ARCH_MT8590_ICX
+	default n
+	help
+	  Say Y to enable SONY LT3650 battery charger driver.
+
 source "drivers/power/reset/Kconfig"
 
 endif # POWER_SUPPLY

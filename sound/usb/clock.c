@@ -1,4 +1,8 @@
 /*
+ * Copyright 2016 Sony Corporation
+ * File changed on 2016-01-20
+ */
+/*
  *   Clock domain and sample rate management functions
  *
  *   This program is free software; you can redistribute it and/or modify
@@ -190,7 +194,7 @@ static int __uac_clock_find_source(struct snd_usb_audio *chip,
 		if (validate && !uac_clock_source_is_valid(chip, entity_id)) {
 			snd_printk(KERN_ERR "usb-audio:%d: clock source %d is not valid, cannot use\n",
 				   chip->dev->devnum, entity_id);
-			return -ENXIO;
+			//return -ENXIO;
 		}
 		return entity_id;
 	}

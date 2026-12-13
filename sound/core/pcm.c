@@ -215,6 +215,11 @@ static char *snd_pcm_format_names[] = {
 	FORMAT(G723_40_1B),
 	FORMAT(DSD_U8),
 	FORMAT(DSD_U16_LE),
+	#ifdef MTK_ADD_DSD_DOP_SUPPORT
+	FORMAT(DSD_U32_LE),
+	FORMAT(DSD_U16_BE),
+	FORMAT(DSD_U32_BE),
+	#endif
 };
 
 const char *snd_pcm_format_name(snd_pcm_format_t format)

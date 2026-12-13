@@ -1,3 +1,7 @@
+/*
+ * Copyright 2016,2017 Sony Corporation
+ * File Changed on 2016-10-17
+ */
 /* rc-main.c - Remote Controller core module
  *
  * Copyright (C) 2009-2010 by Mauro Carvalho Chehab <mchehab@redhat.com>
@@ -27,6 +31,17 @@
 
 /* FIXME: IR_KEYPRESS_TIMEOUT should be protocol specific */
 #define IR_KEYPRESS_TIMEOUT 250
+
+/* #define KEY_REPEAT_FLAG */
+
+static int i4_ir_keypress_timeout = IR_KEYPRESS_TIMEOUT;
+
+void rc_set_keypress_timeout(int i4value)
+{
+	i4_ir_keypress_timeout = i4value;
+}
+EXPORT_SYMBOL_GPL(rc_set_keypress_timeout);
+
 
 /* Used to keep track of known keymaps */
 static LIST_HEAD(rc_map_list);
@@ -533,7 +548,11 @@ static void ir_do_keyup(struct rc_dev *dev, bool sync)
 	if (!dev->keypressed)
 		return;
 
+#ifdef CONFIG_ARCH_MT8590_ICX
+	pr_warn("[RC]key Up (0x%04x)\n", dev->last_keycode);
+#else
 	IR_dprintk(1, "keyup key 0x%04x\n", dev->last_keycode);
+#endif
 	input_report_key(dev->input_dev, dev->last_keycode, 0);
 	if (sync)
 		input_sync(dev->input_dev);
@@ -642,9 +661,13 @@ static void ir_do_keydown(struct rc_dev *dev, int scancode,
 		dev->last_toggle = toggle;
 		dev->last_keycode = keycode;
 
+#ifdef CONFIG_ARCH_MT8590_ICX
+		pr_notice("[RC]Key Down (0x%04x:0x%04x)\n", keycode, scancode);
+#else
 		IR_dprintk(1, "%s: key down event, "
 			   "key 0x%04x, scancode 0x%04x\n",
 			   dev->input_name, keycode, scancode);
+#endif
 		input_report_key(dev->input_dev, keycode, 1);
 	}
 
@@ -670,7 +693,8 @@ void rc_keydown(struct rc_dev *dev, int scancode, u8 toggle)
 	ir_do_keydown(dev, scancode, keycode, toggle);
 
 	if (dev->keypressed) {
-		dev->keyup_jiffies = jiffies + msecs_to_jiffies(IR_KEYPRESS_TIMEOUT);
+		//dev->keyup_jiffies = jiffies + msecs_to_jiffies(IR_KEYPRESS_TIMEOUT);
+		dev->keyup_jiffies = jiffies + msecs_to_jiffies(i4_ir_keypress_timeout);
 		mod_timer(&dev->timer_keyup, dev->keyup_jiffies);
 	}
 	spin_unlock_irqrestore(&dev->keylock, flags);
@@ -1093,7 +1117,11 @@ int rc_register_device(struct rc_dev *dev)
 	 * 110/114ms, using 33ms as a repeat period is not the right thing
 	 * to do.
 	 */
+#ifdef KEY_REPEAT_FLAG
 	dev->input_dev->rep[REP_PERIOD] = 125;
+#else
+    dev->input_dev->rep[REP_PERIOD] = 0;
+#endif /* KEY_REPEAT_FLAG */
 
 	path = kobject_get_path(&dev->dev.kobj, GFP_KERNEL);
 	printk(KERN_INFO "%s: %s as %s\n",

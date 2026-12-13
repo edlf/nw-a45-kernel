@@ -1,4 +1,8 @@
 /*
+ * Copyright 2016 Sony Corporation
+ * File changed on 2016-01-20
+ */
+/*
  * (C) Copyright Linus Torvalds 1999
  * (C) Copyright Johannes Erdfelt 1999-2001
  * (C) Copyright Andreas Gal 1999
@@ -6,7 +10,8 @@
  * (C) Copyright Deti Fliegl 1999
  * (C) Copyright Randy Dunlap 2000
  * (C) Copyright David Brownell 2000-2002
- * 
+ * (C) Copyright Mediatek Inc. 2017
+ *
  * This program is free software; you can redistribute it and/or modify it
  * under the terms of the GNU General Public License as published by the
  * Free Software Foundation; either version 2 of the License, or (at your
@@ -1186,6 +1191,21 @@ int usb_hcd_link_urb_to_ep(struct usb_hcd *hcd, struct urb *urb)
 }
 EXPORT_SYMBOL_GPL(usb_hcd_link_urb_to_ep);
 
+#if (defined(USB_HOST_QMU_ENABLE) || defined(USB11_HOST_QMU_ENABLE))
+int usb_hcd_link_going_urb_to_ep(struct urb *urb)
+{
+	int		rc = 0;
+
+	spin_lock(&hcd_urb_list_lock);
+	list_del_init(&urb->urb_list);
+	urb->unlinked = 0;
+	list_add_tail(&urb->urb_list, &urb->ep->urb_going_list);
+	spin_unlock(&hcd_urb_list_lock);
+	return rc;
+}
+EXPORT_SYMBOL_GPL(usb_hcd_link_going_urb_to_ep);
+#endif
+
 /**
  * usb_hcd_check_unlink_urb - check whether an URB may be unlinked
  * @hcd: host controller to which @urb was submitted
@@ -1209,13 +1229,17 @@ int usb_hcd_check_unlink_urb(struct usb_hcd *hcd, struct urb *urb,
 		int status)
 {
 	struct list_head	*tmp;
+	bool found = false;
 
 	/* insist the urb is still queued */
 	list_for_each(tmp, &urb->ep->urb_list) {
-		if (tmp == &urb->urb_list)
+		if (tmp == &urb->urb_list) {
+			found = true;
 			break;
+		}
 	}
-	if (tmp != &urb->urb_list)
+
+	if (!found)
 		return -EIDRM;
 
 	/* Any status except -EINPROGRESS means something already started to
@@ -1509,6 +1533,20 @@ int usb_hcd_map_urb_for_dma(struct usb_hcd *hcd, struct urb *urb,
 }
 EXPORT_SYMBOL_GPL(usb_hcd_map_urb_for_dma);
 
+#if USB_URB_TASKLET_CB
+static void usb_urb_tasklet(unsigned long data)
+{
+	struct urb *urb = (void *)data;
+	if(!urb)
+		return;
+	urb->complete (urb);
+	atomic_dec (&urb->use_count);
+	if (unlikely(atomic_read(&urb->reject)))
+		wake_up (&usb_kill_urb_queue);
+	usb_put_urb (urb);
+}
+#endif
+
 /*-------------------------------------------------------------------------*/
 
 /* may be called in any context with a valid urb->dev usecount
@@ -1581,6 +1619,9 @@ static int unlink1(struct usb_hcd *hcd, struct urb *urb, int status)
 		 * it has not yet fully queued the urb to begin with.
 		 * Such failures should be harmless. */
 		value = hcd->driver->urb_dequeue(hcd, urb, status);
+		#if USB_URB_TASKLET_CB
+		//tasklet_kill(&urb->tasklet); //may cause tasklet no callback
+		#endif
 	}
 	return value;
 }
@@ -1657,11 +1698,16 @@ void usb_hcd_giveback_urb(struct usb_hcd *hcd, struct urb *urb, int status)
 
 	/* pass ownership to the completion handler */
 	urb->status = status;
+	#if USB_URB_TASKLET_CB
+	tasklet_init(&urb->tasklet, usb_urb_tasklet, (unsigned long)urb);
+	tasklet_hi_schedule(&urb->tasklet);
+	#else
 	urb->complete (urb);
 	atomic_dec (&urb->use_count);
 	if (unlikely(atomic_read(&urb->reject)))
 		wake_up (&usb_kill_urb_queue);
 	usb_put_urb (urb);
+	#endif
 }
 EXPORT_SYMBOL_GPL(usb_hcd_giveback_urb);
 

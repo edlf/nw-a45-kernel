@@ -1,7 +1,12 @@
 /*
+ * Copyright 2016 Sony Corporation
+ * File changed on 2016-01-20
+ */
+/*
  *  Digital Audio (PCM) abstract layer
  *  Copyright (c) by Jaroslav Kysela <perex@perex.cz>
  *                   Abramo Bagnara <abramo@alsa-project.org>
+ *  Copyright (C) 2017 Mediatek Inc.
  *
  *
  *   This program is free software; you can redistribute it and/or modify
@@ -1926,8 +1931,9 @@ static int wait_for_avail(struct snd_pcm_substream *substream,
 			err = -EPIPE;
 			goto _endloop;
 		case SNDRV_PCM_STATE_DRAINING:
-			if (is_playback)
+			if (is_playback){
 				err = -EPIPE;
+			}	
 			else 
 				avail = 0; /* indicate draining */
 			goto _endloop;
@@ -2071,6 +2077,10 @@ static snd_pcm_sframes_t snd_pcm_lib_write1(struct snd_pcm_substream *substream,
 		}
 	}
  _end_unlock:
+	#ifdef MTK_ADD_DSD_DOP_SUPPORTXXXXX /* XXX: Sony temp */
+ 	if(err < 0)
+	 	printk("[USB]%s:%d err:%d\n", __FUNCTION__, __LINE__, err);
+	#endif
 	runtime->twake = 0;
 	if (xfer > 0 && err >= 0)
 		snd_pcm_update_state(substream, runtime);
@@ -2092,18 +2102,133 @@ static int pcm_sanity_check(struct snd_pcm_substream *substream)
 	return 0;
 }
 
+#ifdef MTK_ADD_DSD_DOP_SUPPORT
+/*
+	DSD_U8 to DSD_U32
+*/
+static int dsd_deal_data(char *dst, char *src, size_t size) 
+{ 
+	u32 tmp[8];  
+	u32 i;  //in byte
+	int err = 0;
+	if (!dst || !src) { // log and return 0;
+		printk("[USB]%s:%d dst null.\n", __FUNCTION__, __LINE__);
+	}
+	if (!size) { // log and return 0; 
+		printk("[USB]%s:%d size is 0.\n", __FUNCTION__, __LINE__);
+	}
+	if(size%8 != 0){
+		printk("[USB]%s:%d size error, size:%d.\n", __FUNCTION__, __LINE__,
+				size);
+		err = -1;
+	}
+	
+	for (i = 0; i < size; i = i + 8)
+	{
+		tmp[0] = src[0 + i];
+		tmp[1] = src[2 + i];
+		tmp[2] = src[4 + i];
+		tmp[3] = src[6 + i];
+		tmp[4] = src[1 + i];
+		tmp[5] = src[3 + i];
+		tmp[6] = src[5 + i];
+		tmp[7] = src[7 + i];
+		dst[0 + i] = tmp[0];
+		dst[1 + i] = tmp[1];
+		dst[2 + i] = tmp[2];
+		dst[3 + i] = tmp[3];
+		dst[4 + i] = tmp[4];
+		dst[5 + i] = tmp[5];
+		dst[6 + i] = tmp[6];
+		dst[7 + i] = tmp[7];
+	}
+	
+	return  err;
+}
+/*
+	U8  : L0R0 L1R1 L2R2 L3R3
+	convert to:
+	U16: L0L1 R0R1 L2L3 R2R3
+*/
+static int dop_deal_data(char *dst, char *src, size_t size)
+{
+	u32 tmp[4];
+	u32 i;  //in byte
+	int err = 0;
+	if (!dst || !src) { // log and return 0;
+		printk("[USB]%s:%d dst null.\n", __FUNCTION__, __LINE__);
+		return err;
+	}
+	if (!size) { // log and return 0;
+		printk("[USB]%s:%d size is 0.\n", __FUNCTION__, __LINE__);
+		return err;
+	}
+	if(size%4 != 0){
+		printk("[USB]%s:%d size error, size:%d.\n", __FUNCTION__, __LINE__,
+				size);
+		err = -1;
+		return err;
+	}
+#if 0
+	for (i = 0; i < size; i = i + 4)
+	{
+		//tmp[0] = src[0 + i];
+		tmp[1] = src[2 + i];
+		tmp[2] = src[1 + i];
+		//tmp[3] = src[3 + i];
+		//dst[0 + i] = tmp[0];
+		dst[1 + i] = tmp[1];
+		dst[2 + i] = tmp[2];
+		//dst[3 + i] = tmp[3];
+	}
+#else
+    for (i = 0; i < size; i = i + 4)
+	{
+		tmp[0] = src[2 + i];
+		tmp[1] = src[0 + i];
+		tmp[2] = src[3 + i];
+		tmp[3] = src[1 + i];
+		dst[0 + i] = tmp[0];
+		dst[1 + i] = tmp[1];
+		dst[2 + i] = tmp[2];
+		dst[3 + i] = tmp[3];
+	}
+#endif
+	return  err;
+}
+
+#endif
 snd_pcm_sframes_t snd_pcm_lib_write(struct snd_pcm_substream *substream, const void __user *buf, snd_pcm_uframes_t size)
 {
 	struct snd_pcm_runtime *runtime;
 	int nonblock;
 	int err;
-
 	err = pcm_sanity_check(substream);
 	if (err < 0)
 		return err;
 	runtime = substream->runtime;
 	nonblock = !!(substream->f_flags & O_NONBLOCK);
-
+#ifdef MTK_ADD_DSD_DOP_SUPPORT
+	// should check input data is DSD_U8
+	//if not, how to ?  should talk late
+	//if so, do as follow
+	if(substream->dsd_dop_type & DSD_TYPE){
+		err = dsd_deal_data(buf, buf, frames_to_bytes(runtime, size));
+		if(err < 0){
+			printk("[USB]%s:%d dsd_deal_data error:%d\n",
+					__FUNCTION__, __LINE__, err);
+		}
+	}
+#if 1
+	if(substream->dsd_dop_type & DOP_TYPE){
+		err = dop_deal_data(buf, buf, frames_to_bytes(runtime, size));
+		if(err < 0){
+			printk("[USB]%s:%d dop_deal_data error:%d\n",
+					__FUNCTION__, __LINE__, err);
+		}
+	}
+#endif
+#endif	
 	if (runtime->access != SNDRV_PCM_ACCESS_RW_INTERLEAVED &&
 	    runtime->channels > 1)
 		return -EINVAL;

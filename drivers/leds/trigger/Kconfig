@@ -89,6 +89,15 @@ config LEDS_TRIGGER_DEFAULT_ON
 	  This allows LEDs to be initialised in the ON state.
 	  If unsure, say Y.
 
+config LEDS_TRIGGER_NOTIFY_ONCE
+	tristate "LED Trigger event notification method"
+	depends on LEDS_TRIGGERS
+	help
+	  This allows uevent of changing LEDs trigger is issued
+	  only when the trigger to be set is different from the current
+	  trigger.
+	  If unsure, say Y.
+
 comment "iptables trigger is under Netfilter config (LED target)"
 	depends on LEDS_TRIGGERS
 

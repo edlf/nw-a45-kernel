@@ -1467,7 +1467,7 @@ struct v4l2_encoder_cmd {
 		struct {
 			__u32 data[8];
 		} raw;
-	};
+	} params;
 };
 
 /* Decoder commands */
@@ -1516,7 +1516,7 @@ struct v4l2_decoder_cmd {
 		struct {
 			__u32 data[16];
 		} raw;
-	};
+	} params;
 };
 #endif
 

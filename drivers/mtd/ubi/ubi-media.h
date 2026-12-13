@@ -1,4 +1,8 @@
 /*
+ * Copyright 2016 Sony Corporation
+ * File changed on 2016-01-20
+ */
+/*
  * Copyright (c) International Business Machines Corp., 2006
  *
  * This program is free software; you can redistribute it and/or modify
@@ -29,6 +33,10 @@
 
 #ifndef __UBI_MEDIA_H__
 #define __UBI_MEDIA_H__
+
+//#ifndef CONFIG_MTK_SLC_NAND_SUPPORT
+//#define CONFIG_BLB 1
+//#endif
 
 #include <asm/byteorder.h>
 
@@ -295,7 +303,11 @@ struct ubi_vid_hdr {
 } __packed;
 
 /* Internal UBI volumes count */
+#ifdef CONFIG_BLB
+#define UBI_INT_VOL_COUNT 2
+#else
 #define UBI_INT_VOL_COUNT 1
+#endif
 
 /*
  * Starting ID of internal volumes: 0x7fffefff.
@@ -311,6 +323,16 @@ struct ubi_vid_hdr {
 #define UBI_LAYOUT_VOLUME_EBS    2
 #define UBI_LAYOUT_VOLUME_NAME   "layout volume"
 #define UBI_LAYOUT_VOLUME_COMPAT UBI_COMPAT_REJECT
+
+/* The backup volume contains LSB page backup */
+#ifdef CONFIG_BLB
+#define UBI_BACKUP_VOLUME_ID     (UBI_LAYOUT_VOLUME_ID+1)
+#define UBI_BACKUP_VOLUME_TYPE   UBI_VID_DYNAMIC
+#define UBI_BACKUP_VOLUME_ALIGN  1
+#define UBI_BACKUP_VOLUME_EBS    2
+#define UBI_BACKUP_VOLUME_NAME   "backup volume"
+#define UBI_BACKUP_VOLUME_COMPAT 0//UBI_COMPAT_REJECT
+#endif
 
 /* The maximum number of volumes per one UBI device */
 #define UBI_MAX_VOLUMES 128
@@ -375,10 +397,22 @@ struct ubi_vtbl_record {
 	__be32  crc;
 } __packed;
 
+#ifdef CONFIG_BLB
+struct ubi_blb_spare {
+	__be16  pnum;
+	__be16  lnum;
+	__be16  num;
+	__be16  page;
+	__be32  vol_id;
+	__be64  sqnum;
+	__be32  crc;
+} __attribute__ ((packed));
+#endif
+
 /* UBI fastmap on-flash data structures */
 
-#define UBI_FM_SB_VOLUME_ID	(UBI_LAYOUT_VOLUME_ID + 1)
-#define UBI_FM_DATA_VOLUME_ID	(UBI_LAYOUT_VOLUME_ID + 2)
+#define UBI_FM_SB_VOLUME_ID	(UBI_LAYOUT_VOLUME_ID + 2)
+#define UBI_FM_DATA_VOLUME_ID	(UBI_LAYOUT_VOLUME_ID + 3)
 
 /* fastmap on-flash data structure format version */
 #define UBI_FM_FMT_VERSION	1
