@@ -596,10 +596,16 @@
 	pinctrl-0 = <&mmc3_pins_default>;
 	pinctrl-1 = <&mmc3_pins_uhs>;
 	bus-width = <8>;
-	/* As in U-Boot, until the source clock is confirmed */
-	max-frequency = <10000000>;
+	/*
+	 * Run MSDC30_3 from MSDCPLL / 2 (200 MHz), as Sony did: from the
+	 * 104 MHz it was left on, DDR52 only gets a 26 MHz bus
+	 */
+	assigned-clocks = <&topckgen CLK_TOP_MSDC30_3_SEL>;
+	assigned-clock-parents = <&topckgen CLK_TOP_MSDCPLL_D2>;
+	max-frequency = <52000000>;
 	vmmc-supply = <&emmc_vcc>;
 	cap-mmc-highspeed;
+	mmc-ddr-3_3v;
 	non-removable;
 	no-sd;
 	no-sdio;
