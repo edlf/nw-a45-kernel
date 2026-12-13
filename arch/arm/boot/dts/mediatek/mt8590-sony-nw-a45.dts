@@ -160,6 +160,10 @@
 	};
 };
 
+&wifi {
+	status = "okay";
+};
+
 /*
  * MT6323 PMIC. Only the connectivity LDOs are described: a regulator
  * the kernel does not know about is left as the preloader set it, while
