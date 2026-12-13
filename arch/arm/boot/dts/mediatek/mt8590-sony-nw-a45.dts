@@ -54,6 +54,20 @@
 	};
 
 	/*
+	 * The BLS PWM (pin GPIO203) feeds the PWM input of a TI LM3630 LED
+	 * driver (I2C1 0x36, enable GPIO124), which the boot loader sets up.
+	 * The vendor ran it at about 76 kHz; duty 100/300 of 1023 were its
+	 * minimum and default.
+	 */
+	backlight: backlight {
+		compatible = "pwm-backlight";
+		pwms = <&bls 0 13000>;
+		brightness-levels = <0 100 300 1023>;
+		num-interpolated-steps = <64>;
+		default-brightness-level = <128>;
+	};
+
+	/*
 	 * Replaced by ATAG_MEM at boot. The preloader reports 483 MiB (the
 	 * rest of the 512 MiB is the secure world's).
 	 */
@@ -137,6 +151,35 @@
 
 &uart0 {
 	status = "okay";
+};
+
+&bls {
+	status = "okay";
+};
+
+&dsi {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+
+	/* the boot loader drives LCM_RST_B (an MMSYS register): no GPIO */
+	panel@0 {
+		compatible = "sony,nw-a45-panel", "himax,hx8379c";
+		reg = <0>;
+		backlight = <&backlight>;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&dsi_out>;
+			};
+		};
+	};
+
+	port {
+		dsi_out: endpoint {
+			remote-endpoint = <&panel_in>;
+		};
+	};
 };
 
 &btif {

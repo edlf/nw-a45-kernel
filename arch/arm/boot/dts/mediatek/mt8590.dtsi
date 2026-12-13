@@ -190,6 +190,15 @@
 			status = "disabled";
 		};
 
+		mipi_tx0: dsi-phy@10010000 {
+			compatible = "mediatek,mt2701-mipi-tx";
+			reg = <0x10010000 0x90>;
+			clocks = <&clk26m>;
+			clock-output-names = "mipi_tx0_pll";
+			#clock-cells = <0>;
+			#phy-cells = <0>;
+		};
+
 		sysirq: interrupt-controller@10200100 {
 			compatible = "mediatek,mt2701-sysirq", "mediatek,mt6577-sysirq";
 			interrupt-controller;
@@ -332,6 +341,73 @@
 			clocks = <&msdc3_src>, <&msdc3_src>;
 			clock-names = "source", "hclk";
 			status = "disabled";
+		};
+
+		/*
+		 * Display: the MT2701 main path, OVL -> RDMA0 -> COLOR -> BLS ->
+		 * DSI. No IOMMU yet: the engines read physical addresses (SMI
+		 * bypass, as the boot loader leaves it).
+		 */
+		mmsys: syscon@14000000 {
+			compatible = "mediatek,mt2701-mmsys", "syscon";
+			reg = <0x14000000 0x1000>;
+			#clock-cells = <1>;
+			power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
+		};
+
+		ovl: ovl@14007000 {
+			compatible = "mediatek,mt2701-disp-ovl";
+			reg = <0x14007000 0x1000>;
+			interrupts = <GIC_SPI 153 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&mmsys CLK_MM_DISP_OVL>;
+			power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
+		};
+
+		rdma0: rdma@14008000 {
+			compatible = "mediatek,mt2701-disp-rdma";
+			reg = <0x14008000 0x1000>;
+			interrupts = <GIC_SPI 152 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&mmsys CLK_MM_DISP_RDMA>;
+			power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
+		};
+
+		bls: pwm@1400a000 {
+			compatible = "mediatek,mt2701-disp-pwm";
+			reg = <0x1400a000 0x1000>;
+			#pwm-cells = <2>;
+			clocks = <&mmsys CLK_MM_MDP_BLS_26M>, <&mmsys CLK_MM_DISP_BLS>;
+			clock-names = "main", "mm";
+			power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
+			status = "disabled";
+		};
+
+		color: color@1400b000 {
+			compatible = "mediatek,mt2701-disp-color";
+			reg = <0x1400b000 0x1000>;
+			interrupts = <GIC_SPI 156 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&mmsys CLK_MM_DISP_COLOR>;
+			power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
+		};
+
+		dsi: dsi@1400c000 {
+			compatible = "mediatek,mt2701-dsi";
+			reg = <0x1400c000 0x1000>;
+			interrupts = <GIC_SPI 157 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&mmsys CLK_MM_DSI_ENGINE>, <&mmsys CLK_MM_DSI_DIG>,
+				 <&mipi_tx0>;
+			clock-names = "engine", "digital", "hs";
+			phys = <&mipi_tx0>;
+			phy-names = "dphy";
+			power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
+			status = "disabled";
+		};
+
+		mutex: mutex@1400e000 {
+			compatible = "mediatek,mt2701-disp-mutex";
+			reg = <0x1400e000 0x1000>;
+			interrupts = <GIC_SPI 161 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&mmsys CLK_MM_MUTEX_32K>;
+			power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
 		};
 	};
 };
