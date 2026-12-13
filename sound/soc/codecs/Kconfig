@@ -1174,6 +1174,14 @@ config SND_SOC_CS530X_SPI
 	  Enable support for Cirrus Logic CS530X ADCs
 	  with SPI control.
 
+config SND_SOC_CXD3778GF
+	tristate "Sony CXD3778GF codec"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  The Sony CXD3778GF audio codec with S-Master headphone amplifier,
+	  as in the NW-A40 series Walkman.
+
 config SND_SOC_CX20442
 	tristate
 	depends on TTY
