@@ -27,6 +27,7 @@
 #include <linux/crc16.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
+#include <linux/soc/mediatek/mt8590-consys.h>
 #include <linux/io.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
@@ -127,6 +128,10 @@ struct mtkstp_dev {
 	/* H:4 reassembly of the Bluetooth channel */
 	struct sk_buff *rx_skb;
 	u8 rx_align, rx_pad;
+
+	/* CONSYS users (Bluetooth, WiFi): the first powers it up */
+	struct mutex users_lock;
+	unsigned int users;
 
 	/* WMT: one command in flight */
 	struct mutex wmt_lock;
@@ -801,7 +806,7 @@ out:
 	return err;
 }
 
-/* mtk_wcn_soc_sw_init() for BTIF, then wmt_func_bt_on() */
+/* mtk_wcn_soc_sw_init() for BTIF */
 static int wmt_init(struct mtkstp_dev *bdev)
 {
 	static const u8 query_stp_cmd[] = { 0x01, 0x04, 0x01, 0x00, 0x04 };
@@ -820,8 +825,6 @@ static int wmt_init(struct mtkstp_dev *bdev)
 	/* FM over the common interface (WMT_FM_COMM) */
 	static const u8 strap_cmd[] = { 0x01, 0x05, 0x02, 0x00, 0x02, 0x02 };
 	static const u8 strap_evt[] = { 0x02, 0x05, 0x02, 0x00, 0x00, 0x02 };
-	static const u8 bt_on_cmd[] = { 0x01, 0x06, 0x02, 0x00, 0x00, 0x01 };
-	static const u8 func_evt[] = { 0x02, 0x06, 0x01, 0x00, 0x00 };
 	u32 chip = 0, hwver = 0, fwver = 0;
 	int err;
 
@@ -877,16 +880,6 @@ static int wmt_init(struct mtkstp_dev *bdev)
 	err = WMT(bdev, "coex", coex_cmd, coex_evt);
 	if (!err)
 		err = WMT(bdev, "FM strap", strap_cmd, strap_evt);
-	if (err)
-		return err;
-
-	/* Bluetooth on */
-	err = regulator_enable(bdev->vcn33_bt);
-	if (err)
-		return err;
-	err = WMT(bdev, "Bluetooth on", bt_on_cmd, func_evt);
-	if (err)
-		regulator_disable(bdev->vcn33_bt);
 	return err;
 }
 
@@ -981,15 +974,21 @@ static void mtkstp_link_down(struct mtkstp_dev *bdev)
 	bdev->rx_skb = NULL;
 }
 
-static int mtkstp_open(struct hci_dev *hdev)
+/* Power CONSYS up and bring WMT up for a first user. */
+static int consys_get(struct mtkstp_dev *bdev)
 {
-	struct mtkstp_dev *bdev = hci_get_drvdata(hdev);
-	int err;
+	int err = 0;
+
+	mutex_lock(&bdev->users_lock);
+	if (bdev->users) {
+		bdev->users++;
+		goto out;
+	}
 
 	err = consys_power_on(bdev);
 	if (err) {
-		bt_dev_err(hdev, "CONSYS power-on failed (%d)", err);
-		return err;
+		dev_err(bdev->dev, "CONSYS power-on failed (%d)\n", err);
+		goto out;
 	}
 
 	err = serdev_device_open(bdev->serdev);
@@ -1001,33 +1000,129 @@ static int mtkstp_open(struct hci_dev *hdev)
 
 	err = wmt_init(bdev);
 	if (err) {
-		bt_dev_err(hdev, "WMT init failed (%d)", err);
+		dev_err(bdev->dev, "WMT init failed (%d)\n", err);
 		goto err_link;
 	}
 
-	return 0;
+	bdev->users = 1;
+	goto out;
 
 err_link:
 	mtkstp_link_down(bdev);
 err_power:
 	consys_power_off(bdev);
+out:
+	mutex_unlock(&bdev->users_lock);
+	return err;
+}
+
+static void consys_put(struct mtkstp_dev *bdev)
+{
+	mutex_lock(&bdev->users_lock);
+	if (!WARN_ON(!bdev->users) && !--bdev->users) {
+		mtkstp_link_down(bdev);
+		consys_power_off(bdev);
+	}
+	mutex_unlock(&bdev->users_lock);
+}
+
+static const u8 wmt_func_evt[] = { 0x02, 0x06, 0x01, 0x00, 0x00 };
+
+static int mtkstp_open(struct hci_dev *hdev)
+{
+	static const u8 bt_on_cmd[] = { 0x01, 0x06, 0x02, 0x00, 0x00, 0x01 };
+	struct mtkstp_dev *bdev = hci_get_drvdata(hdev);
+	int err;
+
+	err = consys_get(bdev);
+	if (err)
+		return err;
+
+	err = regulator_enable(bdev->vcn33_bt);
+	if (err)
+		goto err_put;
+	err = WMT(bdev, "Bluetooth on", bt_on_cmd, wmt_func_evt);
+	if (err)
+		goto err_pa;
+
+	return 0;
+
+err_pa:
+	regulator_disable(bdev->vcn33_bt);
+err_put:
+	consys_put(bdev);
 	return err;
 }
 
 static int mtkstp_close(struct hci_dev *hdev)
 {
 	static const u8 bt_off_cmd[] = { 0x01, 0x06, 0x02, 0x00, 0x00, 0x00 };
-	static const u8 func_evt[] = { 0x02, 0x06, 0x01, 0x00, 0x00 };
 	struct mtkstp_dev *bdev = hci_get_drvdata(hdev);
 
-	WMT(bdev, "Bluetooth off", bt_off_cmd, func_evt);
+	WMT(bdev, "Bluetooth off", bt_off_cmd, wmt_func_evt);
 	regulator_disable(bdev->vcn33_bt);
-
-	mtkstp_link_down(bdev);
-	consys_power_off(bdev);
+	consys_put(bdev);
 
 	return 0;
 }
+
+/* --- WiFi ------------------------------------------------------------------- */
+
+/*
+ * The WiFi function has a bus of its own (the AHB slave at 0x180f0000);
+ * all it needs from here is CONSYS up, WMT initialised and its power
+ * amplifier supply: its driver loads its own firmware.
+ */
+static DEFINE_MUTEX(consys_instance_lock);
+static struct mtkstp_dev *consys_instance;
+static bool consys_wifi_on;
+
+int mtk_consys_wifi_power(bool on)
+{
+	struct mtkstp_dev *bdev;
+	int err = 0;
+
+	mutex_lock(&consys_instance_lock);
+	bdev = consys_instance;
+	if (!bdev) {
+		err = -EPROBE_DEFER;
+		goto out;
+	}
+	if (on == consys_wifi_on)
+		goto out;
+
+	if (on) {
+		err = consys_get(bdev);
+		if (err)
+			goto out;
+		err = regulator_enable(bdev->vcn33_wifi);
+		if (err) {
+			consys_put(bdev);
+			goto out;
+		}
+	} else {
+		regulator_disable(bdev->vcn33_wifi);
+		consys_put(bdev);
+	}
+	consys_wifi_on = on;
+out:
+	mutex_unlock(&consys_instance_lock);
+	return err;
+}
+EXPORT_SYMBOL_GPL(mtk_consys_wifi_power);
+
+phys_addr_t mtk_consys_emi_base(void)
+{
+	phys_addr_t base = 0;
+
+	mutex_lock(&consys_instance_lock);
+	if (consys_instance)
+		base = consys_instance->emi.start;
+	mutex_unlock(&consys_instance_lock);
+
+	return base;
+}
+EXPORT_SYMBOL_GPL(mtk_consys_emi_base);
 
 static int mtkstp_flush(struct hci_dev *hdev)
 {
@@ -1096,6 +1191,7 @@ static int mtkstp_probe(struct serdev_device *serdev)
 	skb_queue_head_init(&bdev->pendq);
 	INIT_WORK(&bdev->tx_work, mtkstp_tx_work);
 	timer_setup(&bdev->retx_timer, stp_retx_timeout, 0);
+	mutex_init(&bdev->users_lock);
 	mutex_init(&bdev->wmt_lock);
 	init_completion(&bdev->wmt_done);
 
@@ -1169,6 +1265,10 @@ static int mtkstp_probe(struct serdev_device *serdev)
 		return err;
 	}
 
+	mutex_lock(&consys_instance_lock);
+	consys_instance = bdev;
+	mutex_unlock(&consys_instance_lock);
+
 	dev_info(dev, "CONSYS window at %pR\n", &bdev->emi);
 	return 0;
 }
@@ -1176,6 +1276,15 @@ static int mtkstp_probe(struct serdev_device *serdev)
 static void mtkstp_remove(struct serdev_device *serdev)
 {
 	struct mtkstp_dev *bdev = serdev_device_get_drvdata(serdev);
+
+	mutex_lock(&consys_instance_lock);
+	if (consys_wifi_on) {
+		regulator_disable(bdev->vcn33_wifi);
+		consys_put(bdev);
+		consys_wifi_on = false;
+	}
+	consys_instance = NULL;
+	mutex_unlock(&consys_instance_lock);
 
 	hci_unregister_dev(bdev->hdev);
 	hci_free_dev(bdev->hdev);
