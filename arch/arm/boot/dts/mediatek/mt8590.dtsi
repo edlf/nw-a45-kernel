@@ -266,6 +266,18 @@
 		 * BTIF: the UART-like link to the CONSYS (connectivity) MCU, the
 		 * MT7622/MT7623 block (vendor hal_btif.h has the same registers)
 		 */
+		i2c1: i2c@11008000 {
+			compatible = "mediatek,mt2701-i2c", "mediatek,mt6577-i2c";
+			reg = <0x11008000 0x70>, <0x11000280 0x80>;
+			interrupts = <GIC_SPI 45 IRQ_TYPE_LEVEL_LOW>;
+			clock-div = <16>;
+			clocks = <&pericfg CLK_PERI_I2C1>, <&pericfg CLK_PERI_AP_DMA>;
+			clock-names = "main", "dma";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
 		btif: serial@1100c000 {
 			compatible = "mediatek,mt8590-btif", "mediatek,mtk-btif";
 			reg = <0x1100c000 0x1000>;
