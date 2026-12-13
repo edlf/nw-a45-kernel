@@ -1018,7 +1018,7 @@ kalUpdateMACAddress (
     ASSERT(pucMacAddr);
 
     if(UNEQUAL_MAC_ADDR(prGlueInfo->prDevHandler->dev_addr, pucMacAddr)) {
-        memcpy(prGlueInfo->prDevHandler->dev_addr, pucMacAddr, PARAM_MAC_ADDR_LEN);
+        eth_hw_addr_set(prGlueInfo->prDevHandler, pucMacAddr);
     }
 
     return;
