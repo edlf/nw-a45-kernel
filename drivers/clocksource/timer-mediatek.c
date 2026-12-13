@@ -17,6 +17,10 @@
 #include <linux/slab.h>
 #include "timer-of.h"
 
+#ifdef CONFIG_ARM
+#include <asm/delay.h>
+#endif
+
 #define TIMER_CLK_EVT           (1)
 #define TIMER_CLK_SRC           (2)
 
@@ -135,6 +139,18 @@ static u64 notrace mtk_gpt_read_sched_clock(void)
 {
 	return readl_relaxed(gpt_sched_reg);
 }
+
+#ifdef CONFIG_ARM
+/* The GPT counter is global: a delay timed by it may migrate between CPUs */
+static unsigned long mtk_gpt_read_delay_timer(void)
+{
+	return readl_relaxed(gpt_sched_reg);
+}
+
+static struct delay_timer mtk_gpt_delay_timer = {
+	.read_current_timer = mtk_gpt_read_delay_timer,
+};
+#endif
 
 static void mtk_gpt_clkevt_time_stop(struct timer_of *to, u8 timer)
 {
@@ -328,6 +344,10 @@ static int __init mtk_gpt_init(struct device_node *node)
 			      clocksource_mmio_readl_up);
 	gpt_sched_reg = timer_of_base(&to) + GPT_CNT_REG(TIMER_CLK_SRC);
 	sched_clock_register(mtk_gpt_read_sched_clock, 32, timer_of_rate(&to));
+#ifdef CONFIG_ARM
+	mtk_gpt_delay_timer.freq = timer_of_rate(&to);
+	register_current_timer_delay(&mtk_gpt_delay_timer);
+#endif
 
 	/* Configure clock event */
 	mtk_gpt_setup(&to, TIMER_CLK_EVT, GPT_CTRL_OP_REPEAT);
