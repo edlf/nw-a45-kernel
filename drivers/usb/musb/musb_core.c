@@ -2810,6 +2810,16 @@ static int musb_suspend(struct device *dev)
 		return ret;
 	}
 
+	/*
+	 * A peripheral that stays powered (s2idle) would see the host reset
+	 * and enumerate it while it sleeps, and its context restore on resume
+	 * would break that: disconnect, and connect again once resumed.
+	 */
+	if (musb->port_mode != MUSB_HOST && musb->softconnect)
+		musb_writeb(musb->mregs, MUSB_POWER,
+			    musb_readb(musb->mregs, MUSB_POWER) &
+			    ~MUSB_POWER_SOFTCONN);
+
 	musb_platform_disable(musb);
 	musb_disable_interrupts(musb);
 
@@ -2881,6 +2891,10 @@ static int musb_resume(struct device *dev)
 	if (error)
 		dev_err(musb->controller, "resume work failed with %i\n",
 			error);
+	if (musb->port_mode != MUSB_HOST && musb->softconnect)
+		musb_writeb(musb->mregs, MUSB_POWER,
+			    musb_readb(musb->mregs, MUSB_POWER) |
+			    MUSB_POWER_SOFTCONN);
 	spin_unlock_irqrestore(&musb->lock, flags);
 
 	pm_runtime_put_autosuspend(dev);
