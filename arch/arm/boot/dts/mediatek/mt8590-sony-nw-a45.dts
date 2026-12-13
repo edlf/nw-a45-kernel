@@ -9,6 +9,7 @@
 
 /dts-v1/;
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
 #include "mt8590.dtsi"
 
 / {
@@ -153,6 +154,13 @@
 		pins-bus {
 			pinmux = <MT2701_PIN_57_SDA1__FUNC_SDA1>,
 				 <MT2701_PIN_58_SCL1__FUNC_SCL1>;
+		};
+	};
+
+	i2c2_pins: i2c2-default {
+		pins-bus {
+			pinmux = <MT2701_PIN_77_SDA2__FUNC_SDA2>,
+				 <MT2701_PIN_78_SCL2__FUNC_SCL2>;
 		};
 	};
 
@@ -311,6 +319,42 @@
  * the kernel does not know about is left as the preloader set it, while
  * a described one that nothing uses would be switched off.
  */
+/ {
+	/* Sony's limits and voltage-to-capacity table for this model */
+	battery: battery {
+		compatible = "simple-battery";
+		constant-charge-current-max-microamp = <700000>;
+		charge-term-current-microamp = <50000>;
+		constant-charge-voltage-max-microvolt = <4200000>;
+		ocv-capacity-celsius = <20>;
+		ocv-capacity-table-0 = <4100000 100>, <3828000 50>,
+				       <3765000 25>, <3714000 13>,
+				       <3559000 7>, <3350000 0>;
+	};
+};
+
+&i2c2 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c2_pins>;
+	clock-frequency = <100000>;
+	status = "okay";
+
+	/*
+	 * Its input is switched by an external power controller (CMIC) through
+	 * CHG_SUSPEND (GPIO21) and FORCE_DCIN (GPIO13): those stay as the boot
+	 * loader set them (drawing, input chosen automatically).
+	 */
+	charger@6b {
+		compatible = "ti,bq24262";
+		reg = <0x6b>;
+		monitored-battery = <&battery>;
+		io-channels = <&mt6323_adc 7>, <&mt6323_adc 5>;
+		io-channel-names = "vbat", "ntc";
+		vbus-detect-gpios = <&pio 116 GPIO_ACTIVE_LOW>;
+		dc-detect-gpios = <&pio 26 GPIO_ACTIVE_LOW>;
+	};
+};
+
 &pwrap {
 	status = "okay";
 
@@ -325,6 +369,30 @@
 		mt6323_adc: adc {
 			compatible = "mediatek,mt6323-auxadc";
 			#io-channel-cells = <1>;
+		};
+
+		keys {
+			compatible = "mediatek,mt6323-keys";
+
+			power {
+				linux,keycodes = <KEY_POWER>;
+				wakeup-source;
+			};
+		};
+
+		/*
+		 * Power off: SYS_WAK_STAT (GPIO5) tells the CMIC the system is up;
+		 * released, the CMIC presses the power key, then the RTC powers
+		 * down. Never drive it low otherwise.
+		 */
+		power-controller {
+			compatible = "mediatek,mt6323-pwrc";
+			power-hold-gpios = <&pio 5 GPIO_ACTIVE_HIGH>;
+			#power-domain-cells = <0>;
+		};
+
+		rtc {
+			compatible = "mediatek,mt6323-rtc";
 		};
 
 		regulators {
