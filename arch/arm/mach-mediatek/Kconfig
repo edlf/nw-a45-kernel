@@ -48,4 +48,12 @@ config MACH_MT8135
 	bool "MediaTek MT8135 SoCs support"
 	default ARCH_MEDIATEK
 
+config MACH_MT8590
+	bool "MediaTek MT8590 SoCs support"
+	default ARCH_MEDIATEK
+	select MACH_MT2701
+	help
+	  The MT8590 is a dual-core sibling of the MT2701 and uses its
+	  drivers.
+
 endif
