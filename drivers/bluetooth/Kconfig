@@ -398,6 +398,23 @@ config BT_MTKSDIO
 	  Say Y here to compile support for MediaTek Bluetooth SDIO devices
 	  into the kernel or say M to compile it as module (btmtksdio).
 
+config BT_MTKSTP
+	tristate "MediaTek MT8590 CONSYS Bluetooth (STP over BTIF)"
+	depends on SERIAL_DEV_BUS
+	depends on OF
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	select CRC16
+	select MFD_SYSCON
+	help
+	  Bluetooth on the connectivity subsystem (CONSYS) built into the
+	  MediaTek MT8590. The host reaches it over the SoC's BTIF block
+	  (an 8250-compatible serial port) using MediaTek's STP framing and
+	  WMT control protocol; the driver powers the CONSYS up and loads
+	  its ROM patches.
+
+	  Say Y here to compile support for it into the kernel or say M to
+	  compile it as module (btmtkstp).
+
 config BT_MTKUART
 	tristate "MediaTek HCI UART driver"
 	depends on BT_HCIUART
