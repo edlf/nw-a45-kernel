@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/sound/sony,cxd3778gf.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Sony CXD3778GF audio codec
+
+maintainers:
+  - Linux Sound Maintainers <linux-sound@vger.kernel.org>
+
+description:
+  Codec with an S-Master digital headphone amplifier, used in Sony Walkman
+  players. It is controlled over I2C and receives playback data on its
+  SDIN1 I2S input, for which it is the clock provider (BCK and LRCK).
+
+allOf:
+  - $ref: dai-common.yaml#
+
+properties:
+  compatible:
+    const: sony,cxd3778gf
+
+  reg:
+    maxItems: 1
+
+  "#sound-dai-cells":
+    const: 0
+
+  vl-enable-gpios:
+    maxItems: 1
+    description: Enables the codec's logic (VL) supply.
+
+  avdd-enable-gpios:
+    maxItems: 1
+    description: Enables the codec's analog (AVDD) supply.
+
+  ldo-enable-gpios:
+    maxItems: 1
+    description: Enables the codec's internal LDO.
+
+  reset-gpios:
+    maxItems: 1
+
+  mute-gpios:
+    maxItems: 1
+    description: Hardware mute of the headphone output.
+
+  vibr-supply:
+    description: 2.8 V supply of the codec, from the PMIC's VIBR LDO.
+
+  vmch-supply:
+    description: 3.3 V supply of the codec, from the PMIC's VMCH LDO.
+
+  sony,lr-reverse:
+    type: boolean
+    description:
+      The board swaps the S-Master's left and right outputs; the codec
+      swaps them back.
+
+required:
+  - compatible
+  - reg
+  - "#sound-dai-cells"
+  - vl-enable-gpios
+  - avdd-enable-gpios
+  - ldo-enable-gpios
+  - reset-gpios
+  - mute-gpios
+  - vibr-supply
+  - vmch-supply
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        codec@4e {
+            compatible = "sony,cxd3778gf";
+            reg = <0x4e>;
+            #sound-dai-cells = <0>;
+            vl-enable-gpios = <&pio 120 GPIO_ACTIVE_HIGH>;
+            avdd-enable-gpios = <&pio 8 GPIO_ACTIVE_HIGH>;
+            ldo-enable-gpios = <&pio 19 GPIO_ACTIVE_HIGH>;
+            reset-gpios = <&pio 201 GPIO_ACTIVE_LOW>;
+            mute-gpios = <&pio 7 GPIO_ACTIVE_LOW>;
+            vibr-supply = <&ldo_vibr>;
+            vmch-supply = <&ldo_vmch>;
+            sony,lr-reverse;
+        };
+    };
