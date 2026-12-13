@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/net/bluetooth/mediatek,mt8590-bluetooth.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT8590 CONSYS Bluetooth
+
+description:
+  The Bluetooth core of the connectivity subsystem (CONSYS) built into the
+  MediaTek MT8590. The host reaches the CONSYS MCU over BTIF using the STP
+  framing and WMT control protocols, so this node is a child of the BTIF
+  serial node (see Documentation/devicetree/bindings/serial/8250.yaml).
+
+maintainers:
+  - Linux Bluetooth <linux-bluetooth@vger.kernel.org>
+
+allOf:
+  - $ref: bluetooth-controller.yaml#
+
+properties:
+  compatible:
+    const: mediatek,mt8590-bluetooth
+
+  power-domains:
+    maxItems: 1
+    description: The CONN power domain.
+
+  clocks:
+    maxItems: 1
+
+  clock-names:
+    const: mcu
+
+  resets:
+    maxItems: 1
+
+  reset-names:
+    const: mcu
+
+  memory-region:
+    maxItems: 1
+    description:
+      1 MiB of DRAM on a 1 MiB boundary, remapped into the CONSYS address
+      space for the firmware's state and dumps.
+
+  mediatek,infracfg:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The infracfg syscon holding the CONSYS memory remap.
+
+  vcn18-supply: true
+  vcn28-supply: true
+  vcn33-bt-supply: true
+  vcn33-wifi-supply: true
+
+  firmware-name:
+    minItems: 1
+    maxItems: 4
+    description:
+      The ROM patch files; their headers give the download order.
+
+required:
+  - compatible
+  - power-domains
+  - clocks
+  - clock-names
+  - resets
+  - reset-names
+  - memory-region
+  - mediatek,infracfg
+  - vcn18-supply
+  - vcn28-supply
+  - vcn33-bt-supply
+  - vcn33-wifi-supply
+  - firmware-name
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/mt2701-clk.h>
+    #include <dt-bindings/power/mt2701-power.h>
+    #include <dt-bindings/reset/mt2701-resets.h>
+
+    serial {
+        bluetooth {
+            compatible = "mediatek,mt8590-bluetooth";
+            power-domains = <&scpsys MT2701_POWER_DOMAIN_CONN>;
+            clocks = <&infracfg CLK_INFRA_CONNMCU>;
+            clock-names = "mcu";
+            resets = <&watchdog MT2701_TOPRGU_CONN_MCU_RST>;
+            reset-names = "mcu";
+            mediatek,infracfg = <&infracfg>;
+            memory-region = <&consys_mem>;
+            vcn18-supply = <&mt6323_vcn18_reg>;
+            vcn28-supply = <&mt6323_vcn28_reg>;
+            vcn33-bt-supply = <&mt6323_vcn33_bt_reg>;
+            vcn33-wifi-supply = <&mt6323_vcn33_wifi_reg>;
+            firmware-name = "ROMv2_lm_patch_1_0_hdr.bin",
+                            "ROMv2_lm_patch_1_1_hdr.bin";
+        };
+    };
