@@ -7,13 +7,18 @@
  * MT2701 clock driver already describes its PLLs as MT8590 ones. Blocks
  * are described with MT2701 compatibles where the hardware matches.
  *
- * This is a first-boot description: clocks are fixed and pin muxing is
- * left as the preloader set it. Real clock controllers come later.
+ * Pin muxing is left as the preloader set it. The MT2701 clock
+ * controllers are described, but most consumers still use the fixed
+ * clocks the first boot used (kernel cmdline keeps unused clocks and
+ * power domains on).
  */
 
+#include <dt-bindings/clock/mt2701-clk.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/phy/phy.h>
+#include <dt-bindings/power/mt2701-power.h>
+#include <dt-bindings/reset/mt2701-resets.h>
 #include "mt2701-pinfunc.h"
 
 / {
@@ -64,7 +69,8 @@
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
 		clock-frequency = <32000>;
-		clock-output-names = "rtc_clk";
+		/* The name the MT2701 clock driver uses as a parent */
+		clock-output-names = "rtc32k";
 	};
 
 	clk26m: oscillator-26m {
@@ -107,14 +113,47 @@
 		#size-cells = <1>;
 		ranges;
 
+		topckgen: syscon@10000000 {
+			compatible = "mediatek,mt2701-topckgen", "syscon";
+			reg = <0x10000000 0x1000>;
+			#clock-cells = <1>;
+		};
+
+		infracfg: syscon@10001000 {
+			compatible = "mediatek,mt2701-infracfg", "syscon";
+			reg = <0x10001000 0x1000>;
+			#clock-cells = <1>;
+			#reset-cells = <1>;
+		};
+
+		pericfg: syscon@10003000 {
+			compatible = "mediatek,mt2701-pericfg", "syscon";
+			reg = <0x10003000 0x1000>;
+			#clock-cells = <1>;
+			#reset-cells = <1>;
+		};
+
 		syscfg_pctl_a: syscon@10005000 {
 			compatible = "mediatek,mt2701-pctl-a-syscfg", "syscon";
 			reg = <0x10005000 0x1000>;
 		};
 
+		/* SPM: the MT2701 power domains (CONN at SPM+0x280, as the vendor's) */
+		scpsys: power-controller@10006000 {
+			compatible = "mediatek,mt8590-scpsys", "syscon";
+			reg = <0x10006000 0x1000>;
+			#power-domain-cells = <1>;
+			infracfg = <&infracfg>;
+			clocks = <&topckgen CLK_TOP_MM_SEL>,
+				 <&topckgen CLK_TOP_MFG_SEL>,
+				 <&topckgen CLK_TOP_ETHIF_SEL>;
+			clock-names = "mm", "mfg", "ethif";
+		};
+
 		watchdog: watchdog@10007000 {
 			compatible = "mediatek,mt2701-wdt", "mediatek,mt6589-wdt";
 			reg = <0x10007000 0x100>;
+			#reset-cells = <1>;
 		};
 
 		timer: timer@10008000 {
@@ -138,6 +177,19 @@
 				     <GIC_SPI 114 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
+		pwrap: pwrap@1000d000 {
+			compatible = "mediatek,mt2701-pwrap";
+			reg = <0x1000d000 0x1000>;
+			reg-names = "pwrap";
+			interrupts = <GIC_SPI 115 IRQ_TYPE_LEVEL_HIGH>;
+			resets = <&infracfg MT2701_INFRA_PMIC_WRAP_RST>;
+			reset-names = "pwrap";
+			clocks = <&infracfg CLK_INFRA_PMICSPI>,
+				 <&infracfg CLK_INFRA_PMICWRAP>;
+			clock-names = "spi", "wrap";
+			status = "disabled";
+		};
+
 		sysirq: interrupt-controller@10200100 {
 			compatible = "mediatek,mt2701-sysirq", "mediatek,mt6577-sysirq";
 			interrupt-controller;
@@ -156,6 +208,12 @@
 			      <0x10214000 0x2000>,
 			      <0x10216000 0x2000>;
 			interrupts = <GIC_PPI 9 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_LEVEL_HIGH)>;
+		};
+
+		apmixedsys: syscon@10209000 {
+			compatible = "mediatek,mt2701-apmixedsys", "syscon";
+			reg = <0x10209000 0x1000>;
+			#clock-cells = <1>;
 		};
 
 		/* UART1 in the vendor numbering */
@@ -192,6 +250,28 @@
 			interrupts = <GIC_SPI 54 IRQ_TYPE_LEVEL_LOW>;
 			clocks = <&clk26m>, <&clk26m>;
 			clock-names = "baud", "bus";
+			status = "disabled";
+		};
+
+		/*
+		 * BTIF: the UART-like link to the CONSYS (connectivity) MCU, the
+		 * MT7622/MT7623 block (vendor hal_btif.h has the same registers)
+		 */
+		btif: serial@1100c000 {
+			compatible = "mediatek,mt8590-btif", "mediatek,mtk-btif";
+			reg = <0x1100c000 0x1000>;
+			interrupts = <GIC_SPI 50 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&pericfg CLK_PERI_BTIF>;
+			clock-names = "main";
+			reg-shift = <2>;
+			reg-io-width = <4>;
+			/*
+			 * Load at most 8 bytes per THR-empty interrupt, as the
+			 * vendor driver does: a full 16-byte load overruns the
+			 * FIFO and the connectivity core loses the frame.
+			 */
+			fifo-size = <16>;
+			tx-threshold = <8>;
 			status = "disabled";
 		};
 
