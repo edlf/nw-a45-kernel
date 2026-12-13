@@ -181,6 +181,9 @@
 		reg = <0x48>;
 		interrupts-extended = <&pio 5 IRQ_TYPE_EDGE_FALLING>; /* EINT5 = GPIO27 */
 		reset-gpios = <&pio 239 GPIO_ACTIVE_LOW>;
+		/* the sensor is mounted rotated by 180 degrees to the panel */
+		touchscreen-inverted-x;
+		touchscreen-inverted-y;
 	};
 };
 
