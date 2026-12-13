@@ -276,6 +276,20 @@
 		};
 
 		/*
+		 * WiFi function of the connectivity core: its AHB slave host
+		 * interface and the AP DMA channel that serves it. The core
+		 * itself is powered by the Bluetooth node's driver.
+		 */
+		wifi: wifi@180f0000 {
+			compatible = "mediatek,mt8590-wifi";
+			reg = <0x180f0000 0x5c>, <0x11000180 0x54>;
+			interrupts = <GIC_SPI 184 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&pericfg CLK_PERI_AP_DMA>;
+			clock-names = "dma";
+			status = "disabled";
+		};
+
+		/*
 		 * USB0 device port (fastboot in U-Boot). U-Boot ungates PERI
 		 * USB0 and enables UNIVPLL, so the clocks are placeholders.
 		 */
