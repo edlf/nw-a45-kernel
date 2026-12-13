@@ -20,8 +20,31 @@
 	};
 
 	chosen {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
 		stdout-path = "serial0:921600n8";
-		bootargs = "earlycon clk_ignore_unused";
+		/*
+		 * The console ends on the screen (tty0). ramoops keeps the
+		 * console tail in the SRAM the vendor kernel used for its RAM
+		 * console: same "DBGC" header, so U-Boot prints it after a
+		 * watchdog reset (panic) and "fastboot oem console" reads it.
+		 */
+		bootargs = "earlycon clk_ignore_unused console=ttyS0,921600 console=tty0 ramoops.mem_address=0x10dc00 ramoops.mem_size=0x1c00 ramoops.console_size=0x1c00 ramoops.record_size=0 ramoops.mem_type=1";
+
+		/*
+		 * U-Boot leaves the panel scanning this RGB565 buffer at the
+		 * start of the frame buffer reservation (bootwalkman handover)
+		 */
+		framebuffer@9fa00000 {
+			compatible = "simple-framebuffer";
+			reg = <0x9fa00000 (480 * 800 * 2)>;
+			width = <480>;
+			height = <800>;
+			stride = <(480 * 2)>;
+			format = "r5g6b5";
+		};
 	};
 
 	/* Replaced by ATAG_MEM at boot */
