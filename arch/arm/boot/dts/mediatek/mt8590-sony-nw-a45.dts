@@ -322,6 +322,11 @@
 		interrupt-controller;
 		#interrupt-cells = <2>;
 
+		mt6323_adc: adc {
+			compatible = "mediatek,mt6323-auxadc";
+			#io-channel-cells = <1>;
+		};
+
 		regulators {
 			compatible = "mediatek,mt6323-regulator";
 
