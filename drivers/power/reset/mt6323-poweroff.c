@@ -8,10 +8,13 @@
  *
  */
 
+#include <linux/delay.h>
 #include <linux/err.h>
+#include <linux/gpio/consumer.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/mfd/mt6323/registers.h>
 #include <linux/mfd/mt6397/core.h>
 #include <linux/mfd/mt6397/rtc.h>
 #include <linux/reboot.h>
@@ -19,14 +22,43 @@
 struct mt6323_pwrc {
 	struct device *dev;
 	struct regmap *regmap;
+	struct gpio_desc *hold_gpio;
 	u32 base;
 };
+
+/* PWRKEY_DEB in CHRSTATUS: 1 while the power key is released */
+#define MT6323_PWRKEY_RELEASED		BIT(1)
+
+/*
+ * Boards with an external power controller (the Sony NW-A45's CMIC) hold
+ * a "system ready" line while running. Releasing it asks the controller to
+ * press the PMIC's power key for about 2 s; power down through the RTC only
+ * once the key is released, or the PMIC starts again.
+ */
+static void mt6323_release_power_hold(struct mt6323_pwrc *pwrc)
+{
+	unsigned int val;
+	int ms;
+
+	gpiod_direction_output(pwrc->hold_gpio, 0);
+	mdelay(1000);
+	for (ms = 1000; ms < 3500; ms += 10) {
+		if (!regmap_read(pwrc->regmap, MT6323_CHRSTATUS, &val) &&
+		    (val & MT6323_PWRKEY_RELEASED))
+			return;
+		mdelay(10);
+	}
+	dev_warn(pwrc->dev, "power key still pressed\n");
+}
 
 static int mt6323_do_pwroff(struct sys_off_data *data)
 {
 	struct mt6323_pwrc *pwrc = data->cb_data;
 	unsigned int val;
 	int ret;
+
+	if (pwrc->hold_gpio)
+		mt6323_release_power_hold(pwrc);
 
 	regmap_write(pwrc->regmap, pwrc->base + RTC_BBPU, RTC_BBPU_KEY);
 	regmap_write(pwrc->regmap, pwrc->base + RTC_WRTGR_MT6323, 1);
@@ -65,6 +97,13 @@ static int mt6323_pwrc_probe(struct platform_device *pdev)
 	pwrc->base = res->start;
 	pwrc->regmap = mt6397_chip->regmap;
 	pwrc->dev = &pdev->dev;
+
+	/* as the boot loader left it: only released at power-off */
+	pwrc->hold_gpio = devm_gpiod_get_optional(&pdev->dev, "power-hold",
+						  GPIOD_ASIS);
+	if (IS_ERR(pwrc->hold_gpio))
+		return dev_err_probe(&pdev->dev, PTR_ERR(pwrc->hold_gpio),
+				     "failed to get power-hold GPIO\n");
 
 	ret = devm_register_sys_off_handler(pwrc->dev,
 					    SYS_OFF_MODE_POWER_OFF,
