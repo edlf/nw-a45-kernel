@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0
+config MT8590_WLAN
+	tristate "MediaTek MT8590 built-in WLAN"
+	depends on CFG80211 && BT_MTKSTP && OF
+	select CFG80211_WEXT
+	help
+	  MediaTek's WLAN driver for the WiFi function of the MT8590
+	  connectivity core (CONSYS), as found in Sony NW-A40 Walkmans.
+	  It needs WIFI_RAM_CODE_8590 from the stock firmware.
+
+	  To compile it as a module, choose M: the module is wlan_mt8590.
