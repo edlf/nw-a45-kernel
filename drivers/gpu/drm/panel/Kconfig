@@ -261,6 +261,17 @@ config DRM_PANEL_HIMAX_HX83121A
 	  display panels, such as the one found in the HUAWEI Matebook E Go
           series.
 
+config DRM_PANEL_HIMAX_HX8379C
+	tristate "Himax HX8379C 480x800 MIPI-DSI LCD panel"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	help
+	  Say Y here to enable support for the Himax HX8379C based 480x800
+	  MIPI-DSI LCD panel of the Sony NW-A40 series Walkman.
+
+	  If M is selected the module will be called panel-himax-hx8379c.
+
 config DRM_PANEL_HIMAX_HX8394
 	tristate "HIMAX HX8394 MIPI-DSI LCD panels"
 	depends on OF
