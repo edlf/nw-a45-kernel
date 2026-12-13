@@ -940,8 +940,13 @@ static const struct mtk_pll_data apmixed_plls[] = {
 			PLL_AO, 21, 0x204, 24, 0x0, 0x204, 0),
 	PLL(CLK_APMIXED_MAINPLL, "mainpll", 0x210, 0x21c, 0xf0000000,
 		  HAVE_RST_BAR, 21, 0x210, 4, 0x0, 0x214, 0),
+	/*
+	 * Always on: it feeds peripherals (USB, among others) whose drivers
+	 * do not all hold it, so the first user to release it (the audio
+	 * front end, on runtime suspend) would cut them off.
+	 */
 	PLL(CLK_APMIXED_UNIVPLL, "univpll", 0x220, 0x22c, 0xf3000000,
-		  HAVE_RST_BAR, 7, 0x220, 4, 0x0, 0x224, 14),
+		  HAVE_RST_BAR | PLL_AO, 7, 0x220, 4, 0x0, 0x224, 14),
 	PLL(CLK_APMIXED_MMPLL, "mmpll", 0x230, 0x23c, 0, 0,
 				21, 0x230, 4, 0x0, 0x234, 0),
 	PLL(CLK_APMIXED_MSDCPLL, "msdcpll", 0x240, 0x24c, 0x00000001, 0,
