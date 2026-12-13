@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Sony Walkman NW-A45 (MediaTek MT8590, vendor board BBDMP3).
+ *
+ * Booted by U-Boot's bootwalkman as an ATAG kernel with this DTB
+ * appended: ATAG_MEM, ATAG_INITRD2 and ATAG_CMDLINE are merged in by
+ * the decompressor (ARM_ATAG_DTB_COMPAT).
+ */
+
+/dts-v1/;
+#include "mt8590.dtsi"
+
+/ {
+	model = "Sony Walkman NW-A45";
+	compatible = "sony,nw-a45", "mediatek,mt8590";
+
+	aliases {
+		serial0 = &uart0;
+		mmc0 = &mmc3;
+	};
+
+	chosen {
+		stdout-path = "serial0:921600n8";
+		bootargs = "earlycon clk_ignore_unused";
+	};
+
+	/* Replaced by ATAG_MEM at boot */
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x80000000 0x20000000>;
+	};
+
+	reserved-memory {
+		/* U-Boot's splash frame buffer (KERNEL_FB_SIZE below the top) */
+		framebuffer@9fa00000 {
+			reg = <0x9fa00000 0x600000>;
+			no-map;
+		};
+	};
+};
+
+&pio {
+	/* The preloader muxes the eMMC pins; these states change nothing */
+	mmc3_pins_default: mmc3-default {
+	};
+
+	mmc3_pins_uhs: mmc3-uhs {
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&mmc3 {
+	pinctrl-names = "default", "state_uhs";
+	pinctrl-0 = <&mmc3_pins_default>;
+	pinctrl-1 = <&mmc3_pins_uhs>;
+	bus-width = <8>;
+	/* As in U-Boot, until the source clock is confirmed */
+	max-frequency = <10000000>;
+	cap-mmc-highspeed;
+	non-removable;
+	no-sd;
+	no-sdio;
+	status = "okay";
+};
