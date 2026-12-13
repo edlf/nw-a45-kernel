@@ -23,7 +23,8 @@ static void __init mediatek_timer_init(void)
 	if (of_machine_is_compatible("mediatek,mt6589") ||
 	    of_machine_is_compatible("mediatek,mt7623") ||
 	    of_machine_is_compatible("mediatek,mt8135") ||
-	    of_machine_is_compatible("mediatek,mt8127")) {
+	    of_machine_is_compatible("mediatek,mt8127") ||
+	    of_machine_is_compatible("mediatek,mt8590")) {
 		/* turn on GPT6 which ungates arch timer clocks */
 		gpt_base = ioremap(GPT6_CON_MT65xx, 0x04);
 
@@ -46,6 +47,7 @@ static const char * const mediatek_board_dt_compat[] = {
 	"mediatek,mt7629",
 	"mediatek,mt8127",
 	"mediatek,mt8135",
+	"mediatek,mt8590",
 	NULL,
 };
 
