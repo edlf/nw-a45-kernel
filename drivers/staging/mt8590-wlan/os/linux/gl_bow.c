@@ -1309,7 +1309,7 @@ kalInitBowDevice(
             /* 1.2 fill hardware address */
             COPY_MAC_ADDR(rMacAddr, prAdapter->rMyMacAddr);
             rMacAddr[0] |= 0x2; // change to local administrated address
-            memcpy(prGlueInfo->rBowInfo.prDevHandler->dev_addr, rMacAddr, ETH_ALEN);
+            eth_hw_addr_set(prGlueInfo->rBowInfo.prDevHandler, rMacAddr);
             memcpy(prGlueInfo->rBowInfo.prDevHandler->perm_addr, prGlueInfo->rBowInfo.prDevHandler->dev_addr, ETH_ALEN);
 
             /* 1.3 register callback functions */

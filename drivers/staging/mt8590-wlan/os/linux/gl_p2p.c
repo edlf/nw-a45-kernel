@@ -1759,7 +1759,7 @@ glRegisterP2P(
     }
 #endif
 
-    memcpy(prGlueInfo->prP2PInfo->prDevHandler->dev_addr, rMacAddr, ETH_ALEN);
+    eth_hw_addr_set(prGlueInfo->prP2PInfo->prDevHandler, rMacAddr);
     memcpy(prGlueInfo->prP2PInfo->prDevHandler->perm_addr, prGlueInfo->prP2PInfo->prDevHandler->dev_addr, ETH_ALEN);
 
     /* 4.3 register callback functions */
