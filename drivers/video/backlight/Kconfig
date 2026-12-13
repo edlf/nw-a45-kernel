@@ -375,6 +375,14 @@ config BACKLIGHT_LM3630
 	help
 	  This supports TI LM3630 Backlight Driver
 
+config BACKLIGHT_ICX_LM3630
+	tristate "Backlight Driver for ICX_LM3630"
+	depends on BACKLIGHT_CLASS_DEVICE && I2C
+	select REGMAP_I2C
+	default y
+	help
+	  This supports TI ICX_LM3630 Backlight Driver
+
 config BACKLIGHT_LM3639
 	tristate "Backlight Driver for LM3639"
 	depends on BACKLIGHT_CLASS_DEVICE && I2C

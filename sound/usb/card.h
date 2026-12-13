@@ -1,12 +1,16 @@
+/*
+ * Copyright 2016 Sony Corporation
+ * File changed on 2016-01-20
+ */
 #ifndef __USBAUDIO_CARD_H
 #define __USBAUDIO_CARD_H
 
 #define MAX_NR_RATES	1024
-#define MAX_PACKS	20
+#define MAX_PACKS	64 //20
 #define MAX_PACKS_HS	(MAX_PACKS * 8)	/* in high speed mode */
-#define MAX_URBS	8
-#define SYNC_URBS	4	/* always four urbs for sync */
-#define MAX_QUEUE	24	/* try not to exceed this queue length, in ms */
+#define MAX_URBS	32
+#define SYNC_URBS	 4	/* always four urbs for sync */
+#define MAX_QUEUE	128 //24	/* try not to exceed this queue length, in ms */
 
 struct audioformat {
 	struct list_head list;
@@ -30,6 +34,10 @@ struct audioformat {
 	struct snd_pcm_chmap_elem *chmap; /* (optional) channel map */
 	bool dsd_dop;			/* add DOP headers in case of DSD samples */
 	bool dsd_bitrev;		/* reverse the bits of each DSD sample */
+	#ifdef MTK_ADD_DSD_DOP_SUPPORT
+	unsigned int dsd_dop_type;
+	unsigned int dsd_dop_select;
+	#endif
 };
 
 struct snd_usb_substream;

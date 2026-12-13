@@ -1,3 +1,9 @@
+/*
+* Copyright (C) 2015 MediaTek Inc.
+* Modification based on code covered by the below mentioned copyright
+* and/or permission notice(s).
+*/
+
 /* -*- linux-c -*-
  * INET		802.1Q VLAN
  *		Ethernet-type device handling.

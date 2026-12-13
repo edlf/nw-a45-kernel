@@ -2,7 +2,11 @@
 # Makefile for USB Host Controller Drivers
 #
 
-ccflags-$(CONFIG_USB_DEBUG) := -DDEBUG
+ifneq ($(CONFIG_USB_XHCI_PLATFORM), )
+	ccflags-$(CONFIG_USB_DEBUG) := -DDEBUG -I$(src)/../../../../mediatek/kernel/include
+else
+	ccflags-$(CONFIG_USB_DEBUG) := -DDEBUG
+endif
 
 isp1760-y := isp1760-hcd.o isp1760-if.o
 
@@ -19,7 +23,10 @@ ifneq ($(CONFIG_USB_XHCI_PLATFORM), )
 	xhci-hcd-y		+= xhci-plat.o
 endif
 
-obj-$(CONFIG_USB_WHCI_HCD)	+= whci/
+obj-$(CONFIG_USB_WHCI_HCD)	    += whci/
+obj-$(CONFIG_MEDIATEK_SOLUTION) += usb20/
+obj-$(CONFIG_MTK_USBFSH)        += usb11/
+obj-$(CONFIG_USB11_MTK_HDRC)    += usb12/
 
 obj-$(CONFIG_PCI)		+= pci-quirks.o
 

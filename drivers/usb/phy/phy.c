@@ -37,6 +37,18 @@ static struct usb_phy *__usb_find_phy(struct list_head *list,
 	return ERR_PTR(-ENODEV);
 }
 
+static struct usb_phy *__mtk_usb_find_phy(struct list_head *list,
+	enum usb_phy_type type, u8 id)
+{	
+	struct usb_phy	*phy = NULL;	
+	printk("%s %d \n",__func__,__LINE__);
+	list_for_each_entry(phy, list, head) {
+		if ((phy->type != type) || (phy->id != id))
+			continue;
+		return phy; 
+	}
+	return ERR_PTR(-ENODEV);
+}
 static struct usb_phy *__usb_find_phy_dev(struct device *dev,
 	struct list_head *list, u8 index)
 {
@@ -144,6 +156,28 @@ err0:
 }
 EXPORT_SYMBOL_GPL(usb_get_phy);
 
+ struct usb_phy *mtk_usb_get_phy(enum usb_phy_type type, u8 id)
+ {
+	 struct usb_phy  *phy = NULL;
+	 unsigned long	 flags;
+ 
+	 spin_lock_irqsave(&phy_lock, flags);
+ 	 printk("%s %d \n",__func__,__LINE__);
+	 phy = __mtk_usb_find_phy(&phy_list, type, id);
+	 if (IS_ERR(phy) || !try_module_get(phy->dev->driver->owner)) {
+		 pr_err("unable to find transceiver of type %s\n",
+			 usb_phy_type_string(type));
+		 goto err0;
+	 }
+ 
+	 get_device(phy->dev);
+ 
+ err0:
+	 spin_unlock_irqrestore(&phy_lock, flags);
+ 
+	 return phy;
+ }
+ EXPORT_SYMBOL_GPL(mtk_usb_get_phy);
  /**
  * devm_usb_get_phy_by_phandle - find the USB PHY by phandle
  * @dev - device that requests this phy

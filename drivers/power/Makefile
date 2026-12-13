@@ -1,4 +1,7 @@
+include $(srctree)/drivers/misc/mediatek/Makefile.custom
+
 ccflags-$(CONFIG_POWER_SUPPLY_DEBUG) := -DDEBUG
+ccflags-$(CONFIG_ICX_USE_BID) += -I$(srctree)/drivers/misc/mediatek/auxadc/
 
 power_supply-y				:= power_supply_core.o
 power_supply-$(CONFIG_SYSFS)		+= power_supply_sysfs.o
@@ -10,6 +13,11 @@ obj-$(CONFIG_GENERIC_ADC_BATTERY)	+= generic-adc-battery.o
 obj-$(CONFIG_PDA_POWER)		+= pda_power.o
 obj-$(CONFIG_APM_POWER)		+= apm_power.o
 obj-$(CONFIG_MAX8925_POWER)	+= max8925_power.o
+ifneq ($(CONFIG_MTK_SMART_BATTERY),)
+obj-$(CONFIG_ARCH_MT6595) += mediatek/
+obj-$(CONFIG_ARCH_MT8127) += mediatek/
+obj-$(CONFIG_ARCH_MT8590) += mediatek/
+endif
 obj-$(CONFIG_WM831X_BACKUP)	+= wm831x_backup.o
 obj-$(CONFIG_WM831X_POWER)	+= wm831x_power.o
 obj-$(CONFIG_WM8350_POWER)	+= wm8350_power.o
@@ -54,3 +62,5 @@ obj-$(CONFIG_POWER_AVS)		+= avs/
 obj-$(CONFIG_CHARGER_SMB347)	+= smb347-charger.o
 obj-$(CONFIG_CHARGER_TPS65090)	+= tps65090-charger.o
 obj-$(CONFIG_POWER_RESET)	+= reset/
+obj-$(CONFIG_ICX_PM_HELPER)	+= icx_pm_helper.o
+obj-$(CONFIG_CHARGER_BQ24262_WMPORT)	+= bq24262_wmport/

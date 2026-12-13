@@ -1,4 +1,14 @@
 /*
+ * Copyright 2016 Sony Corporation
+ * File Changed on 2016-10-17
+ */
+/*
+* Copyright (C) 2015 MediaTek Inc.
+* Modification based on code covered by the below mentioned copyright
+* and/or permission notice(s).
+*/
+
+/*
  *   This program is free software; you can redistribute it and/or modify
  *   it under the terms of the GNU General Public License as published by
  *   the Free Software Foundation; either version 2 of the License, or
@@ -36,6 +46,11 @@
 #define EP_FLAG_ACTIVATED	0
 #define EP_FLAG_RUNNING		1
 #define EP_FLAG_STOPPING	2
+
+#ifdef CONFIG_ARCH_MT8590_ICX
+#define MAX_ALT	8
+struct snd_usb_endpoint ep_entry[MAX_ALT][2];
+#endif
 
 /*
  * snd_usb_endpoint is a model that abstracts everything related to an
@@ -193,7 +208,6 @@ static void prepare_outbound_urb(struct snd_usb_endpoint *ep,
 	int i;
 	struct urb *urb = ctx->urb;
 	unsigned char *cp = urb->transfer_buffer;
-
 	urb->dev = ep->chip->dev; /* we need to set this at each time */
 
 	switch (ep->type) {
@@ -207,8 +221,8 @@ static void prepare_outbound_urb(struct snd_usb_endpoint *ep,
 				int counts;
 
 				if (ctx->packet_size[i])
-					counts = ctx->packet_size[i];
-				else
+                    counts = ctx->packet_size[i];
+                else
 					counts = snd_usb_endpoint_next_packet_size(ep);
 
 				urb->iso_frame_desc[i].offset = offs * ep->stride;
@@ -383,10 +397,11 @@ static void snd_complete_urb(struct urb *urb)
 
 		prepare_inbound_urb(ep, ctx);
 	}
-
-	err = usb_submit_urb(urb, GFP_ATOMIC);
-	if (err == 0)
-		return;
+	if (likely(test_bit(EP_FLAG_RUNNING, &ep->flags))) {
+		err = usb_submit_urb(urb, GFP_ATOMIC);
+		if (err == 0)
+			return;
+	}
 
 	snd_printk(KERN_ERR "cannot submit urb (err = %d)\n", err);
 	//snd_pcm_stop(substream, SNDRV_PCM_STATE_XRUN);
@@ -435,9 +450,22 @@ struct snd_usb_endpoint *snd_usb_add_endpoint(struct snd_usb_audio *chip,
 		    type == SND_USB_ENDPOINT_TYPE_DATA ? "data" : "sync",
 		    ep_num);
 
+#ifdef CONFIG_ARCH_MT8590_ICX
+	if (alts->desc.bAlternateSetting >= MAX_ALT)
+		goto __exit_unlock;
+
+	if (type == SND_USB_ENDPOINT_TYPE_DATA)
+		ep = &ep_entry[alts->desc.bAlternateSetting][0];
+	else
+		ep = &ep_entry[alts->desc.bAlternateSetting][1];
+
+	memset(ep, 0, sizeof(*ep));
+	snd_printdd(KERN_DEBUG "[USB]Selected Alt = %d, ep_pinter = %08X\n", alts->desc.bAlternateSetting, ep);
+#else
 	ep = kzalloc(sizeof(*ep), GFP_KERNEL);
 	if (!ep)
 		goto __exit_unlock;
+#endif
 
 	ep->chip = chip;
 	spin_lock_init(&ep->lock);
@@ -456,15 +484,29 @@ struct snd_usb_endpoint *snd_usb_add_endpoint(struct snd_usb_audio *chip,
 	if (type == SND_USB_ENDPOINT_TYPE_SYNC) {
 		if (get_endpoint(alts, 1)->bLength >= USB_DT_ENDPOINT_AUDIO_SIZE &&
 		    get_endpoint(alts, 1)->bRefresh >= 1 &&
-		    get_endpoint(alts, 1)->bRefresh <= 9)
-			ep->syncinterval = get_endpoint(alts, 1)->bRefresh;
-		else if (snd_usb_get_speed(chip->dev) == USB_SPEED_FULL)
+		    get_endpoint(alts, 1)->bRefresh <= 9){
+		    ep->syncinterval = get_endpoint(alts, 1)->bRefresh;
+			printk("[USB]%s:%d ep length:%d bRefresh:%d sync interval:%d\n", __FUNCTION__, __LINE__,
+					get_endpoint(alts, 1)->bLength, get_endpoint(alts, 1)->bRefresh, ep->syncinterval);
+		}else if (snd_usb_get_speed(chip->dev) == USB_SPEED_FULL){
 			ep->syncinterval = 1;
-		else if (get_endpoint(alts, 1)->bInterval >= 1 &&
-			 get_endpoint(alts, 1)->bInterval <= 16)
-			ep->syncinterval = get_endpoint(alts, 1)->bInterval - 1;
-		else
+			printk("[USB]%s:%d ep sync interval:%d\n", __FUNCTION__, __LINE__,
+					ep->syncinterval);
+		}else if (get_endpoint(alts, 1)->bInterval >= 1 &&
+			 get_endpoint(alts, 1)->bInterval <= 16){
+			 ep->syncinterval = get_endpoint(alts, 1)->bInterval - 1;
+#ifndef CONFIG_ICX_SILENT_LOG
+			printk("[USB]%s:%d ep interval:%d sync interval:%d\n", __FUNCTION__, __LINE__,
+					get_endpoint(alts, 1)->bInterval, ep->syncinterval);
+#else
+			snd_printdd(KERN_DEBUG "[USB]%s:%d ep interval:%d sync interval:%d\n", __FUNCTION__, __LINE__,
+					get_endpoint(alts, 1)->bInterval, ep->syncinterval);
+#endif
+		}else{
+			printk("[USB]%s:%d ep sync interval:%d\n", __FUNCTION__, __LINE__,
+					ep->syncinterval);
 			ep->syncinterval = 3;
+		}
 
 		ep->syncmaxsize = le16_to_cpu(get_endpoint(alts, 1)->wMaxPacketSize);
 	}
@@ -531,7 +573,7 @@ static int deactivate_urbs(struct snd_usb_endpoint *ep, bool force)
 			if (!test_and_set_bit(i, &ep->unlink_mask)) {
 				struct urb *u = ep->urb[i].urb;
 				usb_unlink_urb(u);
-			}
+		}
 		}
 	}
 
@@ -576,54 +618,146 @@ static int data_ep_set_params(struct snd_usb_endpoint *ep,
 {
 	unsigned int maxsize, i, urb_packs, total_packs, packs_per_ms;
 	int is_playback = usb_pipeout(ep->pipe);
+	#ifdef MTK_ADD_DSD_DOP_SUPPORT
+	int frame_bits;	
+#ifndef CONFIG_ICX_SILENT_LOG
+	printk("[USB]%s:%d format:%d DSD_U8:%d dsd_dop_type:0x%x dsd_type:0x%x dop_type:0x%x is dop:%d\n", __FUNCTION__, __LINE__,
+			pcm_format, SNDRV_PCM_FORMAT_DSD_U8, fmt->dsd_dop_type,
+			DSD_TYPE, DOP_TYPE, fmt->dsd_dop);
+#else
+	printk(KERN_NOTICE "[USB]format:%d DSD_U8:%d dsd_dop_type:0x%x dsd_type:0x%x dop_type:0x%x is dop:%d alt_idx:%d\n",
+				pcm_format, SNDRV_PCM_FORMAT_DSD_U8, fmt->dsd_dop_type,
+			DSD_TYPE, DOP_TYPE, fmt->dsd_dop, ep->alt_idx);
+#endif
+	if((fmt->dsd_dop_type & DSD_TYPE) &&
+	    SNDRV_PCM_FORMAT_DSD_U8 == pcm_format){
+		frame_bits = snd_pcm_format_physical_width(SNDRV_PCM_FORMAT_DSD_U32_BE) * channels;
+	}else if((fmt->dsd_dop_type & DOP_TYPE) &&
+	    SNDRV_PCM_FORMAT_DSD_U8 == pcm_format){
+		frame_bits = snd_pcm_format_physical_width(SNDRV_PCM_FORMAT_DSD_U16_BE) * channels;
+	}else{
+		frame_bits = snd_pcm_format_physical_width(pcm_format) * channels;
+	}
+	#else
 	int frame_bits = snd_pcm_format_physical_width(pcm_format) * channels;
-
-	if (pcm_format == SNDRV_PCM_FORMAT_DSD_U16_LE && fmt->dsd_dop) {
+	#endif
+#ifndef CONFIG_ICX_SILENT_LOG
+	printk("[USB]%s:%d set frame_bits:%d\n", __FUNCTION__, __LINE__,
+			frame_bits);
+#else
+	snd_printdd(KERN_DEBUG "[USB]%s:%d set frame_bits:%d\n", __FUNCTION__, __LINE__,
+			frame_bits);
+#endif
+	#ifdef MTK_ADD_DSD_DOP_SUPPORT
+	if (fmt->dsd_dop)
+	#else
+	if (pcm_format == SNDRV_PCM_FORMAT_DSD_U16_LE && fmt->dsd_dop)
+	#endif
+	 {
 		/*
 		 * When operating in DSD DOP mode, the size of a sample frame
 		 * in hardware differs from the actual physical format width
 		 * because we need to make room for the DOP markers.
 		 */
+		#ifdef MTK_ADD_DSD_DOP_SUPPORT
+		frame_bits += channels << 4;
+		#else
 		frame_bits += channels << 3;
+		#endif
 	}
-
+#ifndef CONFIG_ICX_SILENT_LOG
+	printk("[USB]%s:%d ep freqmax:%d freqn:%d frame_bits:%d datainterval:%d\n", __FUNCTION__, __LINE__,
+				ep->freqmax, ep->freqn, frame_bits, ep->datainterval);
+#else
+	snd_printdd(KERN_DEBUG "[USB]%s:%d ep freqmax:%d freqn:%d frame_bits:%d datainterval:%d\n", __FUNCTION__, __LINE__,
+					ep->freqmax, ep->freqn, frame_bits, ep->datainterval);
+#endif
 	ep->datainterval = fmt->datainterval;
 	ep->stride = frame_bits >> 3;
-	ep->silence_value = pcm_format == SNDRV_PCM_FORMAT_U8 ? 0x80 : 0;
+	ep->silence_value = ((pcm_format == SNDRV_PCM_FORMAT_DSD_U8) && (fmt->dsd_dop == 0)) ? 0x69 : 0;
+#ifndef CONFIG_ICX_SILENT_LOG
+	printk("[USB]%s:%d ep freqmax:%d freqn:%d frame_bits:%d datainterval:%d\n", __FUNCTION__, __LINE__,
+				ep->freqmax, ep->freqn, frame_bits, ep->datainterval);
+#else
+	snd_printdd(KERN_DEBUG "[USB]%s:%d ep freqmax:%d freqn:%d frame_bits:%d datainterval:%d\n", __FUNCTION__, __LINE__,
+				ep->freqmax, ep->freqn, frame_bits, ep->datainterval);
+#endif
 
 	/* assume max. frequency is 25% higher than nominal */
 	ep->freqmax = ep->freqn + (ep->freqn >> 2);
 	maxsize = ((ep->freqmax + 0xffff) * (frame_bits >> 3))
 				>> (16 - ep->datainterval);
+#ifndef CONFIG_ICX_SILENT_LOG
+	printk("[USB]%s:%d ep maxp:%d maxsize:%d ep curp:%d fremax:%d\n", __FUNCTION__, __LINE__,
+			ep->maxpacksize, maxsize, ep->curpacksize, ep->freqmax);
+#else
+	snd_printdd(KERN_DEBUG "[USB]%s:%d ep maxp:%d maxsize:%d ep curp:%d fremax:%d\n", __FUNCTION__, __LINE__,
+			ep->maxpacksize, maxsize, ep->curpacksize, ep->freqmax);
+#endif
 	/* but wMaxPacketSize might reduce this */
 	if (ep->maxpacksize && ep->maxpacksize < maxsize) {
+#ifndef CONFIG_ICX_SILENT_LOG
+		printk("[USB]%s:%d ep maxp:%d maxsize:%d ep curp:%d fremax:%d\n", __FUNCTION__, __LINE__,
+			ep->maxpacksize, maxsize, ep->curpacksize, ep->freqmax);
+#else
+		snd_printdd(KERN_DEBUG "[USB]%s:%d ep maxp:%d maxsize:%d ep curp:%d fremax:%d\n", __FUNCTION__, __LINE__,
+			ep->maxpacksize, maxsize, ep->curpacksize, ep->freqmax);
+#endif
 		/* whatever fits into a max. size packet */
 		maxsize = ep->maxpacksize;
 		ep->freqmax = (maxsize / (frame_bits >> 3))
 				<< (16 - ep->datainterval);
 	}
+#ifndef CONFIG_ICX_SILENT_LOG
+	printk("[USB]%s:%d ep maxp:%d maxsize:%d ep curp:%d fremax:%d\n", __FUNCTION__, __LINE__,
+				ep->maxpacksize, maxsize, ep->curpacksize, ep->freqmax);
+#else
+	snd_printdd(KERN_DEBUG "[USB]%s:%d ep maxp:%d maxsize:%d ep curp:%d fremax:%d\n", __FUNCTION__, __LINE__,
+				ep->maxpacksize, maxsize, ep->curpacksize, ep->freqmax);
+#endif
 
 	if (ep->fill_max)
 		ep->curpacksize = ep->maxpacksize;
 	else
 		ep->curpacksize = maxsize;
-
+#ifndef CONFIG_ICX_SILENT_LOG
+	printk("[USB]%s:%d ep maxp:%d maxsize:%d ep curp:%d fremax:%d\n", __FUNCTION__, __LINE__,
+			ep->maxpacksize, maxsize, ep->curpacksize, ep->freqmax);
+#else
+	snd_printdd(KERN_DEBUG "[USB]%s:%d ep maxp:%d maxsize:%d ep curp:%d fremax:%d\n", __FUNCTION__, __LINE__,
+			ep->maxpacksize, maxsize, ep->curpacksize, ep->freqmax);
+#endif
 	if (snd_usb_get_speed(ep->chip->dev) != USB_SPEED_FULL)
 		packs_per_ms = 8 >> ep->datainterval;
 	else
 		packs_per_ms = 1;
-
+#ifndef CONFIG_ICX_SILENT_LOG
+	printk("[USB]%s:%d data intval:%d packs per ms:%d\n", __FUNCTION__, __LINE__, 
+				ep->datainterval, packs_per_ms);
+#else
+	snd_printdd(KERN_DEBUG "[USB]%s:%d data intval:%d packs per ms:%d\n", __FUNCTION__, __LINE__,
+				ep->datainterval, packs_per_ms);
+#endif
 	if (is_playback && !snd_usb_endpoint_implicit_feedback_sink(ep)) {
 		urb_packs = max(ep->chip->nrpacks, 1);
 		urb_packs = min(urb_packs, (unsigned int) MAX_PACKS);
 	} else {
 		urb_packs = 1;
 	}
-
+	
 	urb_packs *= packs_per_ms;
 
-	if (sync_ep && !snd_usb_endpoint_implicit_feedback_sink(ep))
-		urb_packs = min(urb_packs, 1U << sync_ep->syncinterval);
+#ifndef CONFIG_ICX_SILENT_LOG
+	printk("[USB]%s:%d packs per ms:%d urb packs:%d\n", __FUNCTION__, __LINE__, 
+				packs_per_ms, urb_packs);
+#else
+	snd_printdd(KERN_DEBUG "[USB]%s:%d packs per ms:%d urb packs:%d\n", __FUNCTION__, __LINE__,
+				packs_per_ms, urb_packs);
+#endif
+
+	if (sync_ep && !snd_usb_endpoint_implicit_feedback_sink(ep)){
+		urb_packs = min(urb_packs, 1U << (sync_ep->syncinterval));
+	}
 
 	/* decide how many packets to be used */
 	if (is_playback && !snd_usb_endpoint_implicit_feedback_sink(ep)) {
@@ -648,20 +782,46 @@ static int data_ep_set_params(struct snd_usb_endpoint *ep,
 		while (urb_packs > 1 && urb_packs * maxsize >= period_bytes)
 			urb_packs >>= 1;
 		total_packs = MAX_URBS * urb_packs;
+#ifndef CONFIG_ICX_SILENT_LOG
+		printk("[USB]%s:%d MAX URBS:%d urb packs:%d total packs:%d\n", __FUNCTION__, __LINE__, 
+				MAX_URBS, urb_packs, total_packs);
+#else
+		snd_printdd(KERN_DEBUG "[USB]%s:%d MAX URBS:%d urb packs:%d total packs:%d\n", __FUNCTION__, __LINE__,
+				MAX_URBS, urb_packs, total_packs);
+#endif
 	}
-
 	ep->nurbs = (total_packs + urb_packs - 1) / urb_packs;
+#ifndef CONFIG_ICX_SILENT_LOG
+	printk("[USB]%s:%d total packs:%d urb packs:%d nurbs:%d\n", __FUNCTION__, __LINE__, 
+				total_packs, urb_packs, ep->nurbs);
+#else
+	snd_printdd(KERN_DEBUG "[USB]%s:%d total packs:%d urb packs:%d nurbs:%d\n", __FUNCTION__, __LINE__,
+				total_packs, urb_packs, ep->nurbs);
+#endif
 	if (ep->nurbs > MAX_URBS) {
 		/* too much... */
 		ep->nurbs = MAX_URBS;
 		total_packs = MAX_URBS * urb_packs;
+#ifndef CONFIG_ICX_SILENT_LOG
+		printk("[USB]%s:%d MAX_URBS:%d nurbs:%d total packs:%d\n", __FUNCTION__, __LINE__, 
+				MAX_URBS, ep->nurbs, total_packs);
+#else
+		snd_printdd(KERN_DEBUG "[USB]%s:%d MAX_URBS:%d nurbs:%d total packs:%d\n", __FUNCTION__, __LINE__,
+				MAX_URBS, ep->nurbs, total_packs);
+#endif
 	} else if (ep->nurbs < 2) {
 		/* too little - we need at least two packets
 		 * to ensure contiguous playback/capture
 		 */
 		ep->nurbs = 2;
+#ifndef CONFIG_ICX_SILENT_LOG
+		printk("[USB]%s:%d nurbs:%d\n", __FUNCTION__, __LINE__, 
+				ep->nurbs);
+#else
+		snd_printdd(KERN_DEBUG "[USB]%s:%d nurbs:%d\n", __FUNCTION__, __LINE__,
+				ep->nurbs);
+#endif
 	}
-
 	/* allocate and initialize data urbs */
 	for (i = 0; i < ep->nurbs; i++) {
 		struct snd_urb_ctx *u = &ep->urb[i];
@@ -709,7 +869,13 @@ static int sync_ep_set_params(struct snd_usb_endpoint *ep,
 					 GFP_KERNEL, &ep->sync_dma);
 	if (!ep->syncbuf)
 		return -ENOMEM;
-
+#ifndef CONFIG_ICX_SILENT_LOG
+	printk("[USB]%s:%d ep num:%d, type:0x%x pipe:0x%x\n", __FUNCTION__, __LINE__,
+			ep->ep_num, ep->type, ep->pipe);
+#else
+	snd_printdd(KERN_DEBUG "[USB]%s:%d ep num:%d, type:0x%x pipe:0x%x\n", __FUNCTION__, __LINE__,
+			ep->ep_num, ep->type, ep->pipe);
+#endif
 	for (i = 0; i < SYNC_URBS; i++) {
 		struct snd_urb_ctx *u = &ep->urb[i];
 		u->index = i;
@@ -768,7 +934,15 @@ int snd_usb_endpoint_set_params(struct snd_usb_endpoint *ep,
 			   ep->ep_num);
 		return -EBUSY;
 	}
-
+	#ifdef MTK_ADD_DSD_DOP_SUPPORT
+#ifndef CONFIG_ICX_SILENT_LOG
+	printk("[USB]%s:%d format:%x channel:%d period bytes:%d rate:%d\n", __FUNCTION__, __LINE__,
+			pcm_format, channels, period_bytes, rate);
+#else
+	snd_printdd(KERN_DEBUG "[USB]%s:%d format:%x channel:%d period bytes:%d rate:%d\n", __FUNCTION__, __LINE__,
+			pcm_format, channels, period_bytes, rate);
+#endif
+	#endif
 	/* release old buffers, if any */
 	release_urbs(ep, 0);
 
@@ -786,7 +960,15 @@ int snd_usb_endpoint_set_params(struct snd_usb_endpoint *ep,
 	ep->freqshift = INT_MIN;
 
 	ep->phase = 0;
-
+	#ifdef MTK_ADD_DSD_DOP_SUPPORT
+#ifndef CONFIG_ICX_SILENT_LOG
+	printk("[USB]%s:%d device speed:%d ep interval:%d maxp:%d fill_max:%d freqn:%d\n", __FUNCTION__, __LINE__,
+			snd_usb_get_speed(ep->chip->dev), ep->datainterval, ep->maxpacksize, ep->fill_max, ep->freqn);
+#else
+	snd_printdd(KERN_DEBUG "[USB]%s:%d device speed:%d ep interval:%d maxp:%d fill_max:%d freqn:%d\n", __FUNCTION__, __LINE__,
+			snd_usb_get_speed(ep->chip->dev), ep->datainterval, ep->maxpacksize, ep->fill_max, ep->freqn);
+#endif
+	#endif
 	switch (ep->type) {
 	case  SND_USB_ENDPOINT_TYPE_DATA:
 		err = data_ep_set_params(ep, pcm_format, channels,
@@ -966,7 +1148,15 @@ void snd_usb_endpoint_free(struct list_head *head)
 
 	ep = list_entry(head, struct snd_usb_endpoint, list);
 	release_urbs(ep, 1);
+#ifdef CONFIG_ARCH_MT8590_ICX
+
+	ep->ep_num = 0;
+	ep->iface = 0;
+	ep->alt_idx = 0;
+
+#else
 	kfree(ep);
+#endif
 }
 
 /**
@@ -1009,14 +1199,12 @@ void snd_usb_handle_sync_urb(struct snd_usb_endpoint *ep,
 		for (i = 0; i < in_ctx->packets; i++)
 			if (urb->iso_frame_desc[i].status == 0)
 				bytes += urb->iso_frame_desc[i].actual_length;
-
 		/*
 		 * skip empty packets. At least M-Audio's Fast Track Ultra stops
 		 * streaming once it received a 0-byte OUT URB
 		 */
 		if (bytes == 0)
 			return;
-
 		spin_lock_irqsave(&ep->lock, flags);
 		out_packet = ep->next_packet + ep->next_packet_write_pos;
 
@@ -1029,7 +1217,6 @@ void snd_usb_handle_sync_urb(struct snd_usb_endpoint *ep,
 		 * in case the number of channels differ between the implicitly
 		 * fed-back endpoint and the synchronizing endpoint.
 		 */
-
 		out_packet->packets = in_ctx->packets;
 		for (i = 0; i < in_ctx->packets; i++) {
 			if (urb->iso_frame_desc[i].status == 0)
@@ -1043,7 +1230,6 @@ void snd_usb_handle_sync_urb(struct snd_usb_endpoint *ep,
 		ep->next_packet_write_pos %= MAX_URBS;
 		spin_unlock_irqrestore(&ep->lock, flags);
 		queue_pending_output_urbs(ep);
-
 		return;
 	}
 

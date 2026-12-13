@@ -18,6 +18,7 @@
 
 #include <linux/mmc/card.h>
 #include <linux/mmc/host.h>
+#include <linux/mmc/sd_misc.h>
 
 #include "core.h"
 #include "mmc_ops.h"
@@ -138,6 +139,11 @@ static int mmc_ios_show(struct seq_file *s, void *data)
 	case MMC_TIMING_MMC_HS200:
 		str = "mmc high-speed SDR200";
 		break;
+#ifdef CONFIG_EMMC_50_FEATURE
+	case MMC_TIMING_MMC_HS400:
+		str = "mmc high-speed HS400(DDR200)";
+		break;
+#endif
 	default:
 		str = "invalid";
 		break;
@@ -202,6 +208,129 @@ static int mmc_clock_opt_set(void *data, u64 val)
 DEFINE_SIMPLE_ATTRIBUTE(mmc_clock_fops, mmc_clock_opt_get, mmc_clock_opt_set,
 	"%llu\n");
 
+#ifdef CONFIG_ICX_MMC_SAMPLE_POINT_DEBUGFS
+extern void msdc_get_resp_dly_pt(struct mmc_host *mmc, int *r_sp_sl, u32 *dly);
+extern void msdc_get_data_dly_pt(struct mmc_host *mmc, int *d_sp_sl, u32 *dly);
+extern void msdc_set_resp_dly_pt(struct mmc_host *mmc, int smp_sel, u32 dly);
+extern void msdc_set_data_dly_pt(struct mmc_host *mmc, int smp_sel, u32 dly);
+extern void msdc_get_map(struct mmc_host *mmc, u64 *resp_map, u64 *data_map);
+
+static int mmc_spdump_show(struct seq_file *s, void *data)
+{
+	struct mmc_host	*host = s->private;
+	const char *str;
+	int r_sp_sl = 0;
+	int smp_sel = 0;
+	int d_sp_sl = 0;
+	u32 dly = 0;
+	u64 resp_map = 0;
+	u64 data_map = 0;
+
+	mmc_claim_host(host);
+
+	msdc_get_map(host, &resp_map, &data_map);
+	msdc_get_resp_dly_pt(host, &r_sp_sl, &dly);
+	if (r_sp_sl == 0)
+		str = "rise";
+	else
+		str = "fall";
+	seq_printf(s, "RESP map[0x%llx]\n", resp_map);
+	seq_printf(s, "RESP dly(%s):\t%d\n", str, dly);
+
+	msdc_get_data_dly_pt(host, &d_sp_sl, &dly);
+	if (d_sp_sl == 0)
+		str = "rise";
+	 else
+		str = "fall";
+	seq_printf(s, "DATA map[0x%llx]\n", data_map);
+	seq_printf(s, "DATA dly(%s):\t%d\n", str, dly);
+
+	mmc_release_host(host);
+	return 0;
+}
+
+static int mmc_spdump_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, mmc_spdump_show, inode->i_private);
+}
+
+static const struct file_operations mmc_spdump_fops = {
+	.open		= mmc_spdump_open,
+	.read		= seq_read,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
+
+static int mmc_resp_sp_get(void *data, u64 *val)
+{
+	struct mmc_host *host = data;
+	int sp_sl = 0;
+	u32 dly;
+
+	mmc_claim_host(host);
+	msdc_get_resp_dly_pt(host, &sp_sl, &dly);
+	mmc_release_host(host);
+
+	*val = dly | (sp_sl << 8);
+	return 0;
+}
+
+static int mmc_resp_sp_set(void *data, u64 val)
+{
+	struct mmc_host *host = data;
+	int sp_sl = 0;
+	u32 dly;
+
+	sp_sl = (val & 0x100);
+	dly   = (val % 32);
+
+	mmc_claim_host(host);
+	msdc_set_resp_dly_pt(host, sp_sl, dly);
+	mmc_release_host(host);
+
+	return 0;
+}
+
+static int mmc_data_sp_get(void *data, u64 *val)
+{
+	struct mmc_host *host = data;
+	int smp_sel = 0;
+	int d_sp_sl = 0;
+	u32 dly = 0;
+
+	mmc_claim_host(host);
+	msdc_get_data_dly_pt(host, &d_sp_sl, &dly);
+	mmc_release_host(host);
+
+	*val = dly | (d_sp_sl << 8);
+	return 0;
+}
+
+static int mmc_data_sp_set(void *data, u64 val)
+{
+	struct mmc_host *host = data;
+	int sp_sl = 0;
+	u32 dly = 0;
+
+	sp_sl = (val & 0x100);
+	dly   = (val % 32);
+
+	mmc_claim_host(host);
+	msdc_set_data_dly_pt(host, sp_sl, dly);
+	mmc_release_host(host);
+
+	return 0;
+}
+
+DEFINE_SIMPLE_ATTRIBUTE(mmc_resp_sp_fops, mmc_resp_sp_get, mmc_resp_sp_set,
+	"0x%08llx\n");
+
+DEFINE_SIMPLE_ATTRIBUTE(mmc_data_sp_fops, mmc_data_sp_get, mmc_data_sp_set,
+	"0x%08llx\n");
+
+#endif /*CONFIG_ICX_MMC_SAMPLE_POINT_DEBUGFS*/
+
 void mmc_add_host_debugfs(struct mmc_host *host)
 {
 	struct dentry *root;
@@ -229,6 +358,18 @@ void mmc_add_host_debugfs(struct mmc_host *host)
 				root, &host->clk_delay))
 		goto err_node;
 #endif
+#ifdef CONFIG_ICX_MMC_SAMPLE_POINT_DEBUGFS
+	if (!debugfs_create_file("spdump", S_IRUSR, root, host, &mmc_spdump_fops))
+		goto err_node;
+
+	if (!debugfs_create_file("resp_sp", S_IRUSR | S_IWUSR, root, host,
+							&mmc_resp_sp_fops))
+		goto err_node;
+
+	if (!debugfs_create_file("data_sp", S_IRUSR | S_IWUSR, root, host,
+							&mmc_data_sp_fops))
+		goto err_node;
+#endif /*CONFIG_ICX_MMC_SAMPLE_POINT_DEBUGFS*/
 #ifdef CONFIG_FAIL_MMC_REQUEST
 	if (fail_request)
 		setup_fault_attr(&fail_default_attr, fail_request);
@@ -334,6 +475,146 @@ static const struct file_operations mmc_dbg_ext_csd_fops = {
 	.llseek		= default_llseek,
 };
 
+#ifdef CONFIG_ICX_MMC_EXTCSD_EXTENSION
+static int mmc_get_extcsd_single(struct mmc_card *card, int idx, u8 *val)
+{
+	u8 *ext_csd;
+	int err;
+
+	if (!val)
+		return -EIO;
+
+	ext_csd = kmalloc(512, GFP_KERNEL);
+	if (!ext_csd)
+		return -ENOMEM;
+
+	mmc_claim_host(card->host);
+	err = mmc_send_ext_csd(card, ext_csd);
+	mmc_release_host(card->host);
+	if (err)
+		goto out;
+	*val = *(ext_csd + idx);
+
+out:
+	kfree(ext_csd);
+	return err;
+}
+
+static int mmc_set_extcsd_single(struct mmc_card *card, int idx, u8 val)
+{
+	int err;
+
+	mmc_claim_host(card->host);
+#ifdef CONFIG_MMC_MULTIPLE_CARDS
+	err = mmc_select_card(card);
+	if (err)
+		goto out;
+#endif
+	err = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL,
+					idx, val, card->ext_csd.generic_cmd6_time);
+	if (err)
+		goto out;
+
+out:
+	mmc_release_host(card->host);
+	return err;
+}
+
+#define EXT_CSD_PARTITION_CONFIG	179	/* R/W */
+#define EXT_CSD_BOOT_NONE			0x00
+#define EXT_CSD_BOOT_PARTITION_1	0x48
+#define EXT_CSD_BOOT_PARTITION_2	0x50
+extern int msdc_reinit_emmc(struct mmc_host *mmc);
+
+static int mmc_boot_config_set(void *data, u64 val)
+{
+	struct mmc_card	*card = data;
+	struct mmc_host *host = card->host;
+	int err;
+	u8 ecd;
+
+	if (val == 0ULL)
+		ecd = EXT_CSD_BOOT_NONE;
+	else if (val == 1ULL && card->rca == 1)
+		ecd = EXT_CSD_BOOT_PARTITION_1;
+	else if (val == 2ULL && card->rca == 1)
+		ecd = EXT_CSD_BOOT_PARTITION_2;
+	else if (val == 99ULL) {
+		ecd = EXT_CSD_BOOT_NONE;
+		printk(KERN_WARNING "[boot_config] rescue mode start\n");
+		mmc_claim_host(host);
+		err = msdc_reinit_emmc(host);
+		mmc_release_host(host);
+		if (err) {
+			printk(KERN_WARNING "[boot_config] mmc reinit error(%d)\n", err);
+			return err;
+		}
+	} else {
+		printk(KERN_WARNING "[boot_config] argment(%llu) error\n", val);
+		return -EIO;
+	}
+
+	err = mmc_set_extcsd_single(card, EXT_CSD_PARTITION_CONFIG, ecd);
+	if (err) {
+		printk(KERN_WARNING "[boot_config] write(0x%x) error(%d)\n", ecd, err);
+		return err;
+	}
+	printk(KERN_WARNING "[boot_config] set(0x%x) ok\n", ecd);
+	return 0;
+}
+
+static int mmc_boot_config_get(void *data, u64 *val)
+{
+	struct mmc_card	*card = data;
+	int err;
+	u8 ecd;
+
+	err = mmc_get_extcsd_single(card, EXT_CSD_PARTITION_CONFIG, &ecd);
+	if (err)
+		return err;
+
+	*val = (u64)ecd;
+	return 0;
+}
+
+DEFINE_SIMPLE_ATTRIBUTE(mmc_boot_config_fops, mmc_boot_config_get, mmc_boot_config_set, "%.2llx\n");
+
+static int mmc_rst_n_en_set(void *data, u64 val)
+{
+	struct mmc_card	*card = data;
+	int err;
+
+	if (val != 1ULL) {
+		printk(KERN_WARNING "[rst_n_en] argment(%llu) error\n", val);
+		return -EIO;
+	}
+
+	err = mmc_set_extcsd_single(card, EXT_CSD_RST_N_FUNCTION, 0x01);
+	if (err) {
+		printk(KERN_WARNING "[rst_n_en] write(0x1) error(%d)\n", err);
+		return err;
+	}
+	printk(KERN_WARNING "[rst_n_en] set(0x1) ok\n");
+	return 0;
+}
+
+static int mmc_rst_n_en_get(void *data, u64 *val)
+{
+	struct mmc_card	*card = data;
+	int err;
+	u8 ecd;
+
+	err = mmc_get_extcsd_single(card, EXT_CSD_RST_N_FUNCTION, &ecd);
+	if (err)
+		return err;
+
+	*val = (u64)ecd;
+	return 0;
+}
+
+DEFINE_SIMPLE_ATTRIBUTE(mmc_rst_n_en_fops, mmc_rst_n_en_get, mmc_rst_n_en_set, "%.2llx\n");
+#endif /*CONFIG_ICX_MMC_EXTCSD_EXTENSION*/
+
 void mmc_add_card_debugfs(struct mmc_card *card)
 {
 	struct mmc_host	*host = card->host;
@@ -365,7 +646,22 @@ void mmc_add_card_debugfs(struct mmc_card *card)
 		if (!debugfs_create_file("ext_csd", S_IRUSR, root, card,
 					&mmc_dbg_ext_csd_fops))
 			goto err;
-
+#ifdef CONFIG_MMC_FFU
+	if (mmc_card_mmc(card))
+		if (!debugfs_create_file("ffu", S_IRUSR, root, card,
+					&mmc_dbg_ffu_fops))
+			goto err;
+#endif
+#ifdef CONFIG_ICX_MMC_EXTCSD_EXTENSION
+	if (mmc_card_mmc(card))
+		if (!debugfs_create_file("boot_config", S_IRUSR | S_IWUSR, root, card,
+					&mmc_boot_config_fops))
+			goto err;
+	if (mmc_card_mmc(card))
+		if (!debugfs_create_file("rst_n_en", S_IRUSR | S_IWUSR, root, card,
+					&mmc_rst_n_en_fops))
+			goto err;
+#endif /*CONFIG_ICX_MMC_EXTCSD_EXTENSION*/
 	return;
 
 err:

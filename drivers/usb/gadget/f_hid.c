@@ -1,4 +1,8 @@
 /*
+ * Copyright 2016 Sony Corporation
+ * File changed on 2016-01-20
+ */
+/*
  * f_hid.c -- USB HID function driver
  *
  * Copyright (C) 2010 Fabien Chouteau <fabien.chouteau@barco.com>
@@ -57,7 +61,9 @@ struct f_hidg {
 	struct usb_function		func;
 
 	struct usb_ep			*in_ep;
+#if !defined(CONFIG_USB_MTK_PORT0_CHARGE)
 	struct usb_ep			*out_ep;
+#endif
 };
 
 static inline struct f_hidg *func_to_hidg(struct usb_function *f)
@@ -73,7 +79,11 @@ static struct usb_interface_descriptor hidg_interface_desc = {
 	.bDescriptorType	= USB_DT_INTERFACE,
 	/* .bInterfaceNumber	= DYNAMIC */
 	.bAlternateSetting	= 0,
+#if defined(CONFIG_USB_MTK_PORT0_CHARGE)
+	.bNumEndpoints		= 1,
+#else
 	.bNumEndpoints		= 2,
+#endif
 	.bInterfaceClass	= USB_CLASS_HID,
 	/* .bInterfaceSubClass	= DYNAMIC */
 	/* .bInterfaceProtocol	= DYNAMIC */
@@ -104,6 +114,7 @@ static struct usb_endpoint_descriptor hidg_hs_in_ep_desc = {
 				      */
 };
 
+#if !defined(CONFIG_USB_MTK_PORT0_CHARGE)
 static struct usb_endpoint_descriptor hidg_hs_out_ep_desc = {
 	.bLength		= USB_DT_ENDPOINT_SIZE,
 	.bDescriptorType	= USB_DT_ENDPOINT,
@@ -115,12 +126,15 @@ static struct usb_endpoint_descriptor hidg_hs_out_ep_desc = {
 				      * (struct hidg_func_descriptor)
 				      */
 };
+#endif
 
 static struct usb_descriptor_header *hidg_hs_descriptors[] = {
 	(struct usb_descriptor_header *)&hidg_interface_desc,
 	(struct usb_descriptor_header *)&hidg_desc,
 	(struct usb_descriptor_header *)&hidg_hs_in_ep_desc,
+#if !defined(CONFIG_USB_MTK_PORT0_CHARGE)
 	(struct usb_descriptor_header *)&hidg_hs_out_ep_desc,
+#endif
 	NULL,
 };
 
@@ -132,12 +146,13 @@ static struct usb_endpoint_descriptor hidg_fs_in_ep_desc = {
 	.bEndpointAddress	= USB_DIR_IN,
 	.bmAttributes		= USB_ENDPOINT_XFER_INT,
 	/*.wMaxPacketSize	= DYNAMIC */
-	.bInterval		= 10, /* FIXME: Add this field in the
+	.bInterval		= 1, /* FIXME: Add this field in the
 				       * HID gadget configuration?
 				       * (struct hidg_func_descriptor)
 				       */
 };
 
+#if !defined(CONFIG_USB_MTK_PORT0_CHARGE)
 static struct usb_endpoint_descriptor hidg_fs_out_ep_desc = {
 	.bLength		= USB_DT_ENDPOINT_SIZE,
 	.bDescriptorType	= USB_DT_ENDPOINT,
@@ -149,12 +164,15 @@ static struct usb_endpoint_descriptor hidg_fs_out_ep_desc = {
 				       * (struct hidg_func_descriptor)
 				       */
 };
+#endif
 
 static struct usb_descriptor_header *hidg_fs_descriptors[] = {
 	(struct usb_descriptor_header *)&hidg_interface_desc,
 	(struct usb_descriptor_header *)&hidg_desc,
 	(struct usb_descriptor_header *)&hidg_fs_in_ep_desc,
+#if !defined(CONFIG_USB_MTK_PORT0_CHARGE)
 	(struct usb_descriptor_header *)&hidg_fs_out_ep_desc,
+#endif
 	NULL,
 };
 
@@ -164,6 +182,10 @@ static struct usb_descriptor_header *hidg_fs_descriptors[] = {
 static ssize_t f_hidg_read(struct file *file, char __user *buffer,
 			size_t count, loff_t *ptr)
 {
+#if defined(CONFIG_USB_MTK_PORT0_CHARGE)
+	return 0;
+#else
+
 	struct f_hidg *hidg = file->private_data;
 	struct f_hidg_req_list *list;
 	struct usb_request *req;
@@ -222,6 +244,7 @@ static ssize_t f_hidg_read(struct file *file, char __user *buffer,
 	}
 
 	return count;
+#endif
 }
 
 static void f_hidg_req_complete(struct usb_ep *ep, struct usb_request *req)
@@ -305,15 +328,18 @@ static unsigned int f_hidg_poll(struct file *file, poll_table *wait)
 
 	if (WRITE_COND)
 		ret |= POLLOUT | POLLWRNORM;
-
+#if !defined(CONFIG_USB_MTK_PORT0_CHARGE)
 	if (READ_COND)
 		ret |= POLLIN | POLLRDNORM;
-
+#endif
 	return ret;
 }
 
 #undef WRITE_COND
+
+#if !defined(CONFIG_USB_MTK_PORT0_CHARGE)
 #undef READ_COND
+#endif
 
 static int f_hidg_release(struct inode *inode, struct file *fd)
 {
@@ -440,6 +466,18 @@ static int hidg_setup(struct usb_function *f,
 		}
 		break;
 
+#ifdef CONFIG_USB_MTK_PORT0_CHARGE
+	case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8
+		  | HID_REQ_SET_IDLE):
+		VDBG(cdev, "hid_set_idle\n");
+		/* send an empty report */
+		length = min_t(unsigned, length, hidg->report_length);
+		memset(req->buf, 0x0, length);
+
+		goto respond;
+		break;
+#endif
+
 	default:
 		VDBG(cdev, "Unknown request 0x%x\n",
 			 ctrl->bRequest);
@@ -467,8 +505,10 @@ static void hidg_disable(struct usb_function *f)
 	usb_ep_disable(hidg->in_ep);
 	hidg->in_ep->driver_data = NULL;
 
+#if !defined(CONFIG_USB_MTK_PORT0_CHARGE)
 	usb_ep_disable(hidg->out_ep);
 	hidg->out_ep->driver_data = NULL;
+#endif
 
 	list_for_each_entry_safe(list, next, &hidg->completed_out_req, list) {
 		list_del(&list->list);
@@ -503,7 +543,7 @@ static int hidg_set_alt(struct usb_function *f, unsigned intf, unsigned alt)
 		hidg->in_ep->driver_data = hidg;
 	}
 
-
+#if !defined(CONFIG_USB_MTK_PORT0_CHARGE)
 	if (hidg->out_ep != NULL) {
 		/* restart endpoint */
 		if (hidg->out_ep->driver_data != NULL)
@@ -545,6 +585,7 @@ static int hidg_set_alt(struct usb_function *f, unsigned intf, unsigned alt)
 			}
 		}
 	}
+#endif
 
 fail:
 	return status;
@@ -581,12 +622,13 @@ static int __init hidg_bind(struct usb_configuration *c, struct usb_function *f)
 	ep->driver_data = c->cdev;	/* claim */
 	hidg->in_ep = ep;
 
+#if !defined(CONFIG_USB_MTK_PORT0_CHARGE)
 	ep = usb_ep_autoconfig(c->cdev->gadget, &hidg_fs_out_ep_desc);
 	if (!ep)
 		goto fail;
 	ep->driver_data = c->cdev;	/* claim */
 	hidg->out_ep = ep;
-
+#endif
 	/* preallocate request and buffer */
 	status = -ENOMEM;
 	hidg->req = usb_ep_alloc_request(hidg->in_ep, GFP_KERNEL);
@@ -602,19 +644,26 @@ static int __init hidg_bind(struct usb_configuration *c, struct usb_function *f)
 	hidg_interface_desc.bInterfaceProtocol = hidg->bInterfaceProtocol;
 	hidg_hs_in_ep_desc.wMaxPacketSize = cpu_to_le16(hidg->report_length);
 	hidg_fs_in_ep_desc.wMaxPacketSize = cpu_to_le16(hidg->report_length);
+#if !defined(CONFIG_USB_MTK_PORT0_CHARGE)
 	hidg_hs_out_ep_desc.wMaxPacketSize = cpu_to_le16(hidg->report_length);
 	hidg_fs_out_ep_desc.wMaxPacketSize = cpu_to_le16(hidg->report_length);
+#endif
 	hidg_desc.desc[0].bDescriptorType = HID_DT_REPORT;
 	hidg_desc.desc[0].wDescriptorLength =
 		cpu_to_le16(hidg->report_desc_length);
 
 	hidg_hs_in_ep_desc.bEndpointAddress =
 		hidg_fs_in_ep_desc.bEndpointAddress;
+
+#if !defined(CONFIG_USB_MTK_PORT0_CHARGE)
 	hidg_hs_out_ep_desc.bEndpointAddress =
 		hidg_fs_out_ep_desc.bEndpointAddress;
-
 	status = usb_assign_descriptors(f, hidg_fs_descriptors,
 			hidg_hs_descriptors, NULL);
+#else
+	status = usb_assign_descriptors(f, hidg_fs_descriptors,
+			NULL, NULL);
+#endif
 	if (status)
 		goto fail;
 
@@ -698,6 +747,9 @@ int __init hidg_bind_config(struct usb_configuration *c,
 	if (index >= minors)
 		return -ENOENT;
 
+#if defined(CONFIG_USB_MTK_PORT0_CHARGE)
+	hidg_interface_desc.iInterface = 0;
+#else
 	/* maybe allocate device-global string IDs, and patch descriptors */
 	if (ct_func_string_defs[CT_FUNC_HID_IDX].id == 0) {
 		status = usb_string_id(c->cdev);
@@ -706,6 +758,7 @@ int __init hidg_bind_config(struct usb_configuration *c,
 		ct_func_string_defs[CT_FUNC_HID_IDX].id = status;
 		hidg_interface_desc.iInterface = status;
 	}
+#endif
 
 	/* allocate and initialize one new instance */
 	hidg = kzalloc(sizeof *hidg, GFP_KERNEL);

@@ -72,6 +72,8 @@ struct musb_ep {
 	char				name[12];
 	struct musb_hw_ep		*hw_ep;
 	struct musb			*musb;
+	u16 fifo_size;
+	enum musb_buf_mode fifo_mode;
 	u8				current_epnum;
 
 	/* ... when enabled/disabled ... */
@@ -90,6 +92,9 @@ struct musb_ep {
 	u8				busy;
 
 	u8				hb_mult;
+
+	/* true if packet is received in fifo and req_list is empty */
+	u8 rx_pending;
 };
 
 static inline struct musb_ep *to_musb_ep(struct usb_ep *ep)

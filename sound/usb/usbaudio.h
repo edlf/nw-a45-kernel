@@ -42,7 +42,10 @@ struct snd_usb_audio {
 	unsigned int probing:1;
 	unsigned int autosuspended:1;	
 	unsigned int txfr_quirk:1; /* Subframe boundaries on transfers */
-	
+    #ifdef MTK_ADD_DSD_DOP_SUPPORT
+    unsigned int assoc_intf_num;
+    unsigned int first_intf_num;
+    #endif
 	int num_interfaces;
 	int num_suspended_intf;
 

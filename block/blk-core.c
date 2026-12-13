@@ -45,6 +45,9 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(block_unplug);
 
 DEFINE_IDA(blk_queue_ida);
 
+int trap_non_toi_io;
+EXPORT_SYMBOL_GPL(trap_non_toi_io);
+
 /*
  * For the allocated request tables
  */
@@ -1016,7 +1019,7 @@ out:
 	 * not count toward the nr_batch_requests limit. There will always
 	 * be some limit enforced by BLK_BATCH_TIME.
 	 */
-	if (ioc_batching(q, ioc))
+	if (ioc_batching(q, ioc) && ioc)
 		ioc->nr_batch_requests--;
 
 	trace_block_getrq(q, bio, rw_flags & 1);
@@ -1665,7 +1668,7 @@ static inline int bio_check_eod(struct bio *bio, unsigned int nr_sectors)
 	maxsector = i_size_read(bio->bi_bdev->bd_inode) >> 9;
 	if (maxsector) {
 		sector_t sector = bio->bi_sector;
-
+#if 0
 		if (maxsector < nr_sectors || maxsector - nr_sectors < sector) {
 			/*
 			 * This may well happen - the kernel calls bread()
@@ -1675,6 +1678,7 @@ static inline int bio_check_eod(struct bio *bio, unsigned int nr_sectors)
 			handle_bad_sector(bio);
 			return 1;
 		}
+#endif
 	}
 
 	return 0;
@@ -1859,6 +1863,9 @@ EXPORT_SYMBOL(generic_make_request);
 void submit_bio(int rw, struct bio *bio)
 {
 	bio->bi_rw |= rw;
+
+	if (unlikely(trap_non_toi_io))
+		BUG_ON(!(bio->bi_flags & BIO_TOI));
 
 	/*
 	 * If it's a regular read/write or a barrier with data attached,

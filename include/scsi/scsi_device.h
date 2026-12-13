@@ -1,3 +1,9 @@
+/*
+ * ChangeLog:
+ *   2015 changed by Sony Corporation
+ *     Implement ICX platform features.
+ */
+
 #ifndef _SCSI_SCSI_DEVICE_H
 #define _SCSI_SCSI_DEVICE_H
 
@@ -184,6 +190,11 @@ struct scsi_device {
 	struct scsi_dh_data	*scsi_dh_data;
 	enum scsi_device_state sdev_state;
 	unsigned long		sdev_data[0];
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+#define	SCSI_MEDIA_NOTIFY_FLAGS_CHANGED		(0x0000)
+	unsigned long		media_notify_flags;
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
+
 } __attribute__((aligned(sizeof(unsigned long))));
 
 struct scsi_dh_devlist {

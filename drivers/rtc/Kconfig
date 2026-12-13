@@ -488,6 +488,13 @@ config RTC_DRV_RV3029C2
 	  This driver can also be built as a module. If so, the module
 	  will be called rtc-rv3029c2.
 
+config RTC_DRV_BU9873
+	tristate "ROHM RTC BU9873"
+	depends on ARCH_MT8590_ICX
+	help
+	  If you say yes here you get support for the RTC on the
+	  BU9873 chips.
+
 endif # I2C
 
 comment "SPI RTC drivers"

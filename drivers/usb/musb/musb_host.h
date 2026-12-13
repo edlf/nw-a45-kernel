@@ -36,6 +36,7 @@
 #define _MUSB_HOST_H
 
 #include <linux/scatterlist.h>
+#include <linux/usb.h>
 
 static inline struct usb_hcd *musb_to_hcd(struct musb *musb)
 {
@@ -49,32 +50,29 @@ static inline struct musb *hcd_to_musb(struct usb_hcd *hcd)
 
 /* stored in "usb_host_endpoint.hcpriv" for scheduled endpoints */
 struct musb_qh {
-	struct usb_host_endpoint *hep;		/* usbcore info */
-	struct usb_device	*dev;
-	struct musb_hw_ep	*hw_ep;		/* current binding */
-
-	struct list_head	ring;		/* of musb_qh */
-	/* struct musb_qh		*next; */	/* for periodic tree */
-	u8			mux;		/* qh multiplexed to hw_ep */
-
-	unsigned		offset;		/* in urb->transfer_buffer */
-	unsigned		segsize;	/* current xfer fragment */
-
-	u8			type_reg;	/* {rx,tx} type register */
-	u8			intv_reg;	/* {rx,tx} interval register */
-	u8			addr_reg;	/* device address register */
-	u8			h_addr_reg;	/* hub address register */
-	u8			h_port_reg;	/* hub port register */
-
-	u8			is_ready;	/* safe to modify hw_ep */
-	u8			type;		/* XFERTYPE_* */
-	u8			epnum;
-	u8			hb_mult;	/* high bandwidth pkts per uf */
-	u16			maxpacket;
-	u16			frame;		/* for periodic schedule */
-	unsigned		iso_idx;	/* in urb->iso_frame_desc[] */
+	struct list_head ring;	/* of musb_qh */
+	struct usb_host_endpoint *hep;	/* usbcore info */
+	struct usb_device *dev;
+	struct musb_hw_ep *hw_ep;	/* current binding */
+	/* struct musb_qh               *next; *//* for periodic tree */
+	unsigned offset;	/* in urb->transfer_buffer */
+	unsigned segsize;	/* current xfer fragment */\
+	unsigned iso_idx;	/* in urb->iso_frame_desc[] */
+	u16 maxpacket;
+	u16 frame;		/* for periodic schedule */
+	u8 mux;			/* qh multiplexed to hw_ep */
+	u8 type_reg;		/* {rx,tx} type register */
+	u8 intv_reg;		/* {rx,tx} interval register */
+	u8 addr_reg;		/* device address register */
+	u8 h_addr_reg;		/* hub address register */
+	u8 h_port_reg;		/* hub port register */
+	u8 is_in;
+	u8 is_use_qmu;
+	u8 is_ready;		/* safe to modify hw_ep */
+	u8 type;		/* XFERTYPE_* */
+	u8 epnum;
+	u8 hb_mult;		/* high bandwidth pkts per uf */
 	struct sg_mapping_iter sg_miter;	/* for highmem in PIO mode */
-	bool			use_sg;		/* to track urb using sglist */
 };
 
 /* map from control or bulk queue head to the first qh on that ring */
@@ -109,4 +107,20 @@ static inline struct urb *next_urb(struct musb_qh *qh)
 	return list_entry(queue->next, struct urb, urb_list);
 }
 
+#if USB_HOST_QMU_ENABLE
+static inline struct urb *next_going_urb(struct musb_qh *qh)
+{
+	struct list_head *queue;
+	struct urb *urb;
+
+	if (!qh)
+		return NULL;
+	queue = &qh->hep->urb_going_list;
+	if (list_empty(queue))
+		return NULL;
+
+	urb = list_entry(queue->next, struct urb, urb_list);
+	return urb;
+}
+#endif
 #endif				/* _MUSB_HOST_H */

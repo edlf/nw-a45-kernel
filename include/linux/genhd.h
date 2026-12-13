@@ -1,3 +1,7 @@
+/*
+ * Copyright 2016 Sony Corporation
+ * File changed on 2016-01-20
+ */
 #ifndef _LINUX_GENHD_H
 #define _LINUX_GENHD_H
 
@@ -7,6 +11,15 @@
  * 		Drew Eckhardt
  *
  *		<drew@colorado.edu>
+ *
+ *	Copyright 2015 Sony Corporation.
+ *	Author: Sony Corporation.
+ */
+
+/*
+ * ChangeLog:
+ *   2015 changed by Sony Corporation
+ *     Implement ICX platform features.
  */
 
 #include <linux/types.h>
@@ -617,6 +630,10 @@ extern void printk_all_partitions(void);
 
 extern struct gendisk *alloc_disk_node(int minors, int node_id);
 extern struct gendisk *alloc_disk(int minors);
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+int disk_set_poll_msecs(struct gendisk *disk, long msecs);
+int disk_uevent_parse_parts_done(struct gendisk *disk);
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
 extern struct kobject *get_disk(struct gendisk *disk);
 extern void put_disk(struct gendisk *disk);
 extern void blk_register_region(dev_t devt, unsigned long range,

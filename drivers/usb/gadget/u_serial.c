@@ -27,9 +27,18 @@
 #include <linux/slab.h>
 #include <linux/export.h>
 #include <linux/module.h>
+#include <linux/fcntl.h>
+#include <linux/fs.h>
+
+#include <linux/tty.h>
+
+#include <linux/serial_core.h>
+#include <linux/serial.h>
+
 
 #include "u_serial.h"
 
+#define ACM_LOG "USB_ACM"
 
 /*
  * This component encapsulates the TTY layer glue needed to provide basic
@@ -82,6 +91,11 @@
  */
 #define QUEUE_SIZE		16
 #define WRITE_BUF_SIZE		8192		/* TX only */
+#define REQ_BUF_SIZE		4096
+////////////////add for BENTEN//////////////////
+struct file *USB_fd = NULL;
+void (*Read_Callback)(void) = NULL;
+////////////////add for BENTEN//////////////////
 
 /* circular buffer */
 struct gs_buf {
@@ -365,6 +379,8 @@ __acquires(&port->port_lock)
 	struct usb_ep		*in = port->port_usb->in;
 	int			status = 0;
 	bool			do_tty_wake = false;
+	static unsigned int	skip = 0;
+	static DEFINE_RATELIMIT_STATE(ratelimit, 1 * HZ, 10);
 
 	while (!list_empty(pool)) {
 		struct usb_request	*req;
@@ -374,7 +390,7 @@ __acquires(&port->port_lock)
 			break;
 
 		req = list_entry(pool->next, struct usb_request, list);
-		len = gs_send_packet(port, req->buf, in->maxpacket);
+		len = gs_send_packet(port, req->buf, REQ_BUF_SIZE);
 		if (len == 0) {
 			wake_up_interruptible(&port->drain_wait);
 			break;
@@ -388,6 +404,20 @@ __acquires(&port->port_lock)
 		pr_vdebug(PREFIX "%d: tx len=%d, 0x%02x 0x%02x 0x%02x ...\n",
 				port->port_num, len, *((u8 *)req->buf),
 				*((u8 *)req->buf+1), *((u8 *)req->buf+2));
+
+		if (__ratelimit(&ratelimit)) {
+			/*
+			printk( ACM_LOG \
+				"%s: ttyGS%d: tx len=%d, 0x%02x 0x%02x 0x%02x ...\n", \
+				__func__, port->port_num, len, *((u8 *)req->buf), \
+				*((u8 *)req->buf+1), *((u8 *)req->buf+2));
+				*/
+			if (skip > 0) {
+				printk( ACM_LOG "%s Too many data, skipped %d bytes", __func__, skip);
+				skip = 0;
+			}
+		} else
+			skip += req->actual;
 
 		/* Drop lock while we call out of driver; completions
 		 * could be issued while we do so.  Disconnection may
@@ -487,6 +517,8 @@ static void gs_rx_push(unsigned long _port)
 	struct list_head	*queue = &port->read_queue;
 	bool			disconnect = false;
 	bool			do_push = false;
+	static unsigned int	skip = 0;
+	static DEFINE_RATELIMIT_STATE(ratelimit, 1 * HZ, 10);
 
 	/* hand any queued data to the tty */
 	spin_lock_irq(&port->port_lock);
@@ -515,6 +547,18 @@ static void gs_rx_push(unsigned long _port)
 			/* normal completion */
 			break;
 		}
+
+		if (__ratelimit(&ratelimit)) {
+			/*printk( ACM_LOG \
+				"%s: ttyGS%d: actual=%d, n_read=%d 0x%02x 0x%02x 0x%02x ...\n", \
+				__func__, port->port_num, req->actual, port->n_read,
+				*((u8 *)req->buf), *((u8 *)req->buf+1), *((u8 *)req->buf+2));*/
+			if (skip > 0) {
+				printk( ACM_LOG "%s Too many data, skipped %d bytes", __func__, skip);
+				skip = 0;
+			}
+		} else
+			skip += req->actual;
 
 		/* push data to (open) tty */
 		if (req->actual) {
@@ -577,8 +621,10 @@ static void gs_rx_push(unsigned long _port)
 	/* If we're still connected, refill the USB RX queue. */
 	if (!disconnect && port->port_usb)
 		gs_start_rx(port);
-
+	
 	spin_unlock_irq(&port->port_lock);
+	if(Read_Callback != NULL)
+    	(*Read_Callback)();
 }
 
 static void gs_read_complete(struct usb_ep *ep, struct usb_request *req)
@@ -647,7 +693,7 @@ static int gs_alloc_requests(struct usb_ep *ep, struct list_head *head,
 	 * be as speedy as we might otherwise be.
 	 */
 	for (i = 0; i < n; i++) {
-		req = gs_alloc_req(ep, ep->maxpacket, GFP_ATOMIC);
+		req = gs_alloc_req(ep, REQ_BUF_SIZE, GFP_ATOMIC);
 		if (!req)
 			return list_empty(head) ? -ENOMEM : 0;
 		req->complete = fn;
@@ -810,6 +856,9 @@ static int gs_open(struct tty_struct *tty, struct file *file)
 
 	pr_debug("gs_open: ttyGS%d (%p,%p)\n", port->port_num, tty, file);
 
+	printk( ACM_LOG \
+		"gs_open: ttyGS%d (%p,%p)\n", port->port_num, tty, file);
+
 	status = 0;
 
 exit_unlock_port:
@@ -845,6 +894,9 @@ static void gs_close(struct tty_struct *tty, struct file *file)
 	}
 
 	pr_debug("gs_close: ttyGS%d (%p,%p) ...\n", port->port_num, tty, file);
+
+	printk( ACM_LOG \
+		"gs_close: ttyGS%d (%p,%p) ...\n", port->port_num, tty, file);
 
 	/* mark port as closing but in use; we can drop port lock
 	 * and sleep if necessary
@@ -895,6 +947,14 @@ static int gs_write(struct tty_struct *tty, const unsigned char *buf, int count)
 	struct gs_port	*port = tty->driver_data;
 	unsigned long	flags;
 	int		status;
+	//ALPS00423739
+	if(!port)
+	{
+		printk("ERROR!!! port is closed!! %s, line %d: port = %p\n", __func__, __LINE__, port);
+		/*abort immediately after disconnect */
+		return -EINVAL;
+	}
+	//ALPS00423739
 
 	pr_vdebug("gs_write: ttyGS%d (%p) writing %d bytes\n",
 			port->port_num, tty, count);
@@ -916,6 +976,15 @@ static int gs_put_char(struct tty_struct *tty, unsigned char ch)
 	unsigned long	flags;
 	int		status;
 
+	//ALPS00423739
+	if(!port)
+	{
+		printk("ERROR!!! port is closed!! %s, line %d: port = %p\n", __func__, __LINE__, port);
+		/*abort immediately after disconnect */
+		return -EINVAL;
+	}
+	//ALPS00423739
+
 	pr_vdebug("gs_put_char: (%d,%p) char=0x%x, called from %pf\n",
 		port->port_num, tty, ch, __builtin_return_address(0));
 
@@ -931,6 +1000,15 @@ static void gs_flush_chars(struct tty_struct *tty)
 	struct gs_port	*port = tty->driver_data;
 	unsigned long	flags;
 
+	//ALPS00423739
+	if(!port)
+	{
+		printk("ERROR!!! port is closed!! %s, line %d: port = %p\n", __func__, __LINE__, port);
+		/*abort immediately after disconnect */
+		return;
+	}
+	//ALPS00423739
+
 	pr_vdebug("gs_flush_chars: (%d,%p)\n", port->port_num, tty);
 
 	spin_lock_irqsave(&port->port_lock, flags);
@@ -944,6 +1022,15 @@ static int gs_write_room(struct tty_struct *tty)
 	struct gs_port	*port = tty->driver_data;
 	unsigned long	flags;
 	int		room = 0;
+
+	//ALPS00423739
+	if(!port)
+	{
+		printk("ERROR!!! port is closed!! %s, line %d: port = %p\n", __func__, __LINE__, port);
+		/*abort immediately after disconnect */
+		return -EINVAL;
+	}
+	//ALPS00423739
 
 	spin_lock_irqsave(&port->port_lock, flags);
 	if (port->port_usb)
@@ -962,6 +1049,15 @@ static int gs_chars_in_buffer(struct tty_struct *tty)
 	unsigned long	flags;
 	int		chars = 0;
 
+	//ALPS00423739
+	if(!port)
+	{
+		printk("ERROR!!! port is closed!! %s, line %d: port = %p\n", __func__, __LINE__, port);
+		/*abort immediately after disconnect */
+		return -EINVAL;
+	}
+	//ALPS00423739
+
 	spin_lock_irqsave(&port->port_lock, flags);
 	chars = gs_buf_data_avail(&port->port_write_buf);
 	spin_unlock_irqrestore(&port->port_lock, flags);
@@ -977,6 +1073,15 @@ static void gs_unthrottle(struct tty_struct *tty)
 {
 	struct gs_port		*port = tty->driver_data;
 	unsigned long		flags;
+
+	//ALPS00423739
+	if(!port)
+	{
+		printk("ERROR!!! port is closed!! %s, line %d: port = %p\n", __func__, __LINE__, port);
+		/*abort immediately after disconnect */
+		return;
+	}
+	//ALPS00423739
 
 	spin_lock_irqsave(&port->port_lock, flags);
 	if (port->port_usb) {
@@ -995,6 +1100,15 @@ static int gs_break_ctl(struct tty_struct *tty, int duration)
 	struct gs_port	*port = tty->driver_data;
 	int		status = 0;
 	struct gserial	*gser;
+
+	//ALPS00423739
+	if(!port)
+	{
+		printk("ERROR!!! port is closed!! %s, line %d: port = %p\n", __func__, __LINE__, port);
+		/*abort immediately after disconnect */
+		return -EINVAL;
+	}
+	//ALPS00423739
 
 	pr_vdebug("gs_break_ctl: ttyGS%d, send break (%d) \n",
 			port->port_num, duration);
@@ -1126,6 +1240,7 @@ int gserial_alloc_line(unsigned char *line_num)
 
 	tty_dev = tty_port_register_device(&ports[port_num].port->port,
 			gs_tty_driver, port_num, NULL);
+
 	if (IS_ERR(tty_dev)) {
 		struct gs_port	*port;
 		pr_err("%s: failed to register tty for port %d, err %ld\n",
@@ -1285,6 +1400,72 @@ void gserial_disconnect(struct gserial *gser)
 }
 EXPORT_SYMBOL_GPL(gserial_disconnect);
 
+////////////////add for BENTEN//////////////////
+int MTK_USB_Open(void)
+{
+	if((USB_fd=filp_open("/dev/ttyGS0", O_RDWR|O_NDELAY|O_NOCTTY,0666))<0) {
+		printk(KERN_ERR"####################################USB_Open : cannot open /dev/ttyGS0\n!");
+		return 0;
+	}
+	printk(KERN_ERR"########################################USB_Open  : opened /dev/ttyGS0\n!");
+	return 1;
+}
+EXPORT_SYMBOL_GPL(MTK_USB_Open);
+
+int MTK_USB_Close(void)
+{
+    if(USB_fd > 0)
+		filp_close(USB_fd,NULL);
+	printk("KERN_ERR########################################MTK_USB_Close  : closed /dev/ttyGS0\n!");
+	Read_Callback = NULL;
+	return 1;
+}
+EXPORT_SYMBOL_GPL(MTK_USB_Close);
+
+int MTK_USB_Write(char *buffer, unsigned size)
+{
+    int pos = 0;
+	int ret = 0;
+	mm_segment_t old_fs;
+	old_fs = get_fs();
+	set_fs(KERNEL_DS);
+	ret = USB_fd->f_op->write(USB_fd, buffer, size,&pos);
+	set_fs(old_fs);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(MTK_USB_Write);
+
+void MTK_USB_Register_Read_Callback(void* function)
+{
+	Read_Callback = function;
+	printk("KERN_ERR########################################MTK_USB_Register_Read_Callback\n!");
+}
+EXPORT_SYMBOL_GPL(MTK_USB_Register_Read_Callback);
+int MTK_USB_Read(char *buffer, unsigned size)
+{
+     int pos = 0;
+	 int ret = 0;
+	mm_segment_t old_fs;
+	old_fs = get_fs();
+	set_fs(KERNEL_DS);
+	ret =  USB_fd->f_op->read(USB_fd, buffer, size, &pos);	
+	 set_fs(old_fs);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(MTK_USB_Read);
+////////////////add for BENTEN//////////////////
+
+struct ktermios usb_tty_std_termios = {	/* for the benefit of tty drivers  */
+	.c_iflag = 0,
+	.c_oflag = 0,
+	.c_cflag = B38400 | CS8 | CREAD | CLOCAL,
+	.c_lflag = 0,
+	.c_cc = 0,
+	.c_ispeed = 38400,
+	.c_ospeed = 38400
+};
+
+
 static int userial_init(void)
 {
 	unsigned			i;
@@ -1301,7 +1482,24 @@ static int userial_init(void)
 	gs_tty_driver->type = TTY_DRIVER_TYPE_SERIAL;
 	gs_tty_driver->subtype = SERIAL_TYPE_NORMAL;
 	gs_tty_driver->flags = TTY_DRIVER_REAL_RAW | TTY_DRIVER_DYNAMIC_DEV;
-	gs_tty_driver->init_termios = tty_std_termios;
+	usb_tty_std_termios.c_cc[VINTR]		= 0;
+	usb_tty_std_termios.c_cc[VQUIT]		= 0;
+	usb_tty_std_termios.c_cc[VERASE]	= 0;
+	usb_tty_std_termios.c_cc[VKILL]		= 0;
+	usb_tty_std_termios.c_cc[VEOF]		= 4;
+	usb_tty_std_termios.c_cc[VTIME]		= 0;
+	usb_tty_std_termios.c_cc[VMIN]		= 1;
+	usb_tty_std_termios.c_cc[VSWTC]		= 0;
+	usb_tty_std_termios.c_cc[VSTART]	= 0;
+	usb_tty_std_termios.c_cc[VSTOP]		= 0;
+	usb_tty_std_termios.c_cc[VSUSP]		= 0;
+	usb_tty_std_termios.c_cc[VEOL]		= 0;
+	usb_tty_std_termios.c_cc[VREPRINT]	= 0;
+	usb_tty_std_termios.c_cc[VDISCARD]	= 0;
+	usb_tty_std_termios.c_cc[VWERASE]	= 0;
+	usb_tty_std_termios.c_cc[VLNEXT]	= 0;
+	usb_tty_std_termios.c_cc[VEOL2]		= 0;
+	gs_tty_driver->init_termios = usb_tty_std_termios;
 
 	/* 9600-8-N-1 ... matches defaults expected by "usbser.sys" on
 	 * MS-Windows.  Otherwise, most of these flags shouldn't affect

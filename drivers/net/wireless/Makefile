@@ -57,3 +57,8 @@ obj-$(CONFIG_MWIFIEX)	+= mwifiex/
 
 obj-$(CONFIG_BRCMFMAC)	+= brcm80211/
 obj-$(CONFIG_BRCMSMAC)	+= brcm80211/
+obj-$(CONFIG_MTK_CONNSYS_WIFI) += mt_soc/
+
+ifneq ($(CONFIG_ARCH_MT6595), y)
+#obj-$(CONFIG_MTK_COMBO_WIFI) += mt66xx/
+endif

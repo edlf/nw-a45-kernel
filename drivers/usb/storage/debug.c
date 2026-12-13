@@ -1,5 +1,12 @@
+/*
+ * Copyright 2016 Sony Corporation
+ * File changed on 2016-01-20
+ */
 /* Driver for USB Mass Storage compliant devices
  * Debugging Functions Source Code File
+ *
+ * Copyright 2015 Sony Corporation.
+ * Author: Sony Corporation.
  *
  * Current development and maintenance by:
  *   (c) 1999-2002 Matthew Dharm (mdharm-usb@one-eyed-alien.net)
@@ -42,9 +49,18 @@
  * 675 Mass Ave, Cambridge, MA 02139, USA.
  */
 
+/*
+ * ChangeLog:
+ *   2015 changed by Sony Corporation
+ *     Implement ICX platform features.
+ */
+
 #include <linux/device.h>
 #include <linux/cdrom.h>
 #include <linux/export.h>
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+#include <linux/moduleparam.h>
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
 #include <scsi/scsi.h>
 #include <scsi/scsi_cmnd.h>
 #include <scsi/scsi_dbg.h>
@@ -53,6 +69,18 @@
 #include "debug.h"
 #include "scsi.h"
 
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+/*! Debug printk flags, default: Supress printk. */
+uint usb_stor_debug_printk = 0;
+EXPORT_SYMBOL_GPL(usb_stor_debug_printk);
+
+module_param_named(debug_printk,usb_stor_debug_printk,uint,0644);
+/*! Debug printk level. */
+int usb_stor_debug_printlv = 7;
+EXPORT_SYMBOL_GPL(usb_stor_debug_printlv);
+
+module_param_named(debug_printlv,usb_stor_debug_printlv,int,0644);
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
 
 void usb_stor_show_command(const struct us_data *us, struct scsi_cmnd *srb)
 {
@@ -169,14 +197,36 @@ void usb_stor_show_sense(const struct us_data *us,
 	keystr = scsi_sense_key_string(key);
 	what = scsi_extd_sense_format(asc, ascq);
 
+#if (!defined(CONFIG_ARCH_MT8590_ICX))
+/* MTK Released code. */
 	if (keystr == NULL)
 		keystr = "(Unknown Key)";
 	if (what == NULL)
 		what = "(unknown ASC/ASCQ)";
-
 	usb_stor_dbg(us, "%s: ", keystr);
 	US_DEBUGPX(what, ascq);
 	US_DEBUGPX("\n");
+#else /* (!defined(CONFIG_ARCH_MT8590_ICX)) */
+/* ICX platform. */
+	/* always do */ {
+		char	key_hex[16];
+		char	asc_ascq_hex[24];
+
+		if (keystr == NULL) {
+							/*  01234567890 */
+			snprintf(key_hex, sizeof(key_hex), "key=0x%.2x", key);
+			keystr = key_hex;
+		}
+		if (what == NULL) {
+								/*    012345678901234567890123456789 */
+			snprintf(asc_ascq_hex, sizeof(asc_ascq_hex), "ASC.ASCQ=0x%.2x.0x%.2x", asc, ascq);
+			what = asc_ascq_hex;
+		}
+		usb_stor_dbg(us, "%s: ", keystr);
+		US_DEBUGPX(what, ascq);
+		US_DEBUGPX("\n");
+	}
+#endif /* (!defined(CONFIG_ARCH_MT8590_ICX)) */
 }
 
 int usb_stor_dbg(const struct us_data *us, const char *fmt, ...)
@@ -186,7 +236,11 @@ int usb_stor_dbg(const struct us_data *us, const char *fmt, ...)
 
 	va_start(args, fmt);
 
+#if (!defined(CONFIG_ARCH_MT8590_ICX))
 	r = dev_vprintk_emit(7, &us->pusb_dev->dev, fmt, args);
+#else /* (!defined(CONFIG_ARCH_MT8590_ICX)) */
+	r = dev_vprintk_emit(usb_stor_debug_printlv, &us->pusb_dev->dev, fmt, args);
+#endif /* (!defined(CONFIG_ARCH_MT8590_ICX)) */
 
 	va_end(args);
 

@@ -16,6 +16,8 @@ struct nop_usb_xceiv_platform_data {
 /* sometimes transceivers are accessed only through e.g. ULPI */
 extern void usb_nop_xceiv_register(void);
 extern void usb_nop_xceiv_unregister(void);
+extern void mtk_usb_nop_xceiv_register(int id);
+extern void mtk_usb_nop_xceiv_unregister(int id);
 #else
 static inline void usb_nop_xceiv_register(void)
 {

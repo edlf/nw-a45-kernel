@@ -92,6 +92,40 @@ struct snd_device {
 };
 
 #define snd_device(n) list_entry(n, struct snd_device, list)
+#ifdef MTK_ADD_DSD_DOP_SUPPORT
+#define DSD_TYPE_A_88_2		(1 << 0)
+#define DSD_TYPE_A_176_4 	(1 << 1)
+#define DSD_TYPE_A_352_8	(1 << 2)
+
+#define DSD_TYPE_B_88_2		(1 << 3)
+#define DSD_TYPE_B_176_4	(1 << 4)
+#define DSD_TYPE_B_352_8	(1 << 5)
+
+#define DOP_TYPE_88_2		(1 << 6)
+#define	DOP_TYPE_176_4		(1 << 7)
+#define	DOP_TYPE_352_8		(1 << 8)
+
+
+#define DSD_TYPE_A			(DSD_TYPE_A_88_2 | DSD_TYPE_A_176_4 | DSD_TYPE_A_352_8)
+#define DSD_TYPE_B			(DSD_TYPE_B_88_2 | DSD_TYPE_B_176_4 | DSD_TYPE_B_352_8)
+#define DSD_TYPE			(DSD_TYPE_A | DSD_TYPE_B)
+#define DOP_TYPE			(DOP_TYPE_88_2 | DOP_TYPE_176_4)
+
+
+#define DSD_DOP_SELECT_DSD_TYPE_A (1 << 0)
+#define DSD_DOP_SELECT_DSD_TYPE_B (1 << 1)
+#define DSD_DOP_SELECT_DSD_TYPE_A_128 (1 << 2)
+#define DSD_DOP_SELECT_DSD_TYPE_B_128 (1 << 3)
+#define DSD_DOP_SELECT_DOP_TYPE (1 << 4)
+
+struct interface_dsd_dop{
+	int iface_no;
+	unsigned int dsd_dop_type;
+	unsigned int dsd_dop_select;
+	struct list_head list;
+};
+
+#endif
 
 /* main structure for soundcard */
 
@@ -146,6 +180,12 @@ struct snd_card {
 	struct snd_mixer_oss *mixer_oss;
 	int mixer_oss_change_count;
 #endif
+#ifdef MTK_ADD_DSD_DOP_SUPPORT
+    unsigned int dsd_count;
+    unsigned int dop_count;
+	unsigned int dsd_dop_type;
+	unsigned int dsd_dop_select;
+#endif
 };
 
 #ifdef CONFIG_PM
@@ -190,6 +230,10 @@ struct snd_minor {
 	const struct file_operations *f_ops;	/* file operations */
 	void *private_data;		/* private data for f_ops->open */
 	struct device *dev;		/* device for sysfs */
+#ifdef MTK_ADD_DSD_DOP_SUPPORT
+	struct device *dsd_dev;
+	struct device *dop_dev;
+#endif
 	struct snd_card *card_ptr;	/* assigned card instance */
 };
 

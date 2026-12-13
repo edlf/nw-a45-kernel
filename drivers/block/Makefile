@@ -42,5 +42,15 @@ obj-$(CONFIG_BLK_DEV_PCIESSD_MTIP32XX)	+= mtip32xx/
 
 obj-$(CONFIG_BLK_DEV_RSXX) += rsxx/
 
+#add_wjing_20150415
+ifeq ($(CONFIG_ARCH_MTK_PROJECT),"bx8590p3_linux")
+obj-y += vsr/
+endif
+
+#sync BBMini1 and bx8590p3
+ifeq ($(CONFIG_ARCH_MTK_PROJECT),"BBMini1_linux")
+obj-y += vsr/
+endif
+
 nvme-y		:= nvme-core.o nvme-scsi.o
 swim_mod-y	:= swim.o swim_asm.o

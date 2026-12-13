@@ -1,3 +1,7 @@
+/*
+ * Copyright 2016 Sony Corporation
+ * File changed on 2016-01-20
+ */
 /* i2c-core.c - a device driver for the iic-bus interface		     */
 /* ------------------------------------------------------------------------- */
 /*   Copyright (C) 1995-99 Simon G. Vogl
@@ -1587,6 +1591,8 @@ int i2c_master_send(const struct i2c_client *client, const char *buf, int count)
 	msg.len = count;
 	msg.buf = (char *)buf;
 
+	msg.timing = client->timing;
+	msg.ext_flag = client->ext_flag;
 	ret = i2c_transfer(adap, &msg, 1);
 
 	/*
@@ -1617,6 +1623,8 @@ int i2c_master_recv(const struct i2c_client *client, char *buf, int count)
 	msg.len = count;
 	msg.buf = buf;
 
+	msg.timing = client->timing;
+	msg.ext_flag = client->ext_flag;
 	ret = i2c_transfer(adap, &msg, 1);
 
 	/*
@@ -1627,6 +1635,59 @@ int i2c_master_recv(const struct i2c_client *client, char *buf, int count)
 }
 EXPORT_SYMBOL(i2c_master_recv);
 
+int mt_i2c_master_send(const struct i2c_client *client, const char *buf, int count, u32 ext_flag)
+{
+	int ret;
+	struct i2c_adapter *adap = client->adapter;
+	struct i2c_msg msg;
+
+	msg.addr = client->addr;
+	msg.flags = client->flags & I2C_M_TEN;
+	msg.timing = client->timing;
+	msg.len = count;
+	msg.buf = (char *)buf;
+	msg.ext_flag = ext_flag;
+	ret = i2c_transfer(adap, &msg, 1);
+
+	/*
+	 * If everything went ok (i.e. 1 msg transmitted), return #bytes
+	 * transmitted, else error code.
+	 */
+	return (ret == 1) ? count : ret;
+}
+EXPORT_SYMBOL(mt_i2c_master_send);
+/**
+ * i2c_master_recv - issue a single I2C message in master receive mode
+ * @client: Handle to slave device
+ * @buf: Where to store data read from slave
+ * @count: How many bytes to read, must be less than 64k since msg.len is u16
+ * @ext_flag: Controller special flags, for example, if you want using DMA, ext_flag |= I2C_DMA_FLAG.
+ * 			is the same to client->ext_flag 
+ *
+ * Returns negative errno, or else the number of bytes read.
+ */
+int mt_i2c_master_recv(const struct i2c_client *client, char *buf, int count, u32 ext_flag)
+{
+	struct i2c_adapter *adap = client->adapter;
+	struct i2c_msg msg;
+	int ret;
+
+	msg.addr = client->addr;
+	msg.flags = client->flags & I2C_M_TEN;
+	msg.flags |= I2C_M_RD;
+	msg.timing = client->timing;
+	msg.len = count;
+	msg.buf = buf;
+	msg.ext_flag = ext_flag;
+	ret = i2c_transfer(adap, &msg, 1);
+
+	/*
+	 * If everything went ok (i.e. 1 msg received), return #bytes received,
+	 * else error code.
+	 */
+	return (ret == 1) ? count : ret;
+}
+EXPORT_SYMBOL(mt_i2c_master_recv);
 /* ----------------------------------------------------
  * the i2c address scanning function
  * Will not work for 10-bit addresses!
@@ -2120,11 +2181,19 @@ static s32 i2c_smbus_xfer_emulated(struct i2c_adapter *adapter, u16 addr,
 			.flags = flags,
 			.len = 1,
 			.buf = msgbuf0,
+#if defined(CONFIG_ARCH_MT8590_ICX) && defined(CONFIG_MTK_I2C)
+			.ext_flag = 0,
+			.timing = 0,
+#endif
 		}, {
 			.addr = addr,
 			.flags = flags | I2C_M_RD,
 			.len = 0,
 			.buf = msgbuf1,
+#if defined(CONFIG_ARCH_MT8590_ICX) && defined(CONFIG_MTK_I2C)
+			.ext_flag = 0,
+			.timing = 0,
+#endif
 		},
 	};
 

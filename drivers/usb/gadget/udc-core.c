@@ -1,3 +1,7 @@
+/*
+ * Copyright 2016 Sony Corporation
+ * File changed on 2016-01-20
+ */
 /**
  * udc.c - Core UDC Framework
  *
@@ -187,6 +191,8 @@ int usb_add_gadget_udc_release(struct device *parent, struct usb_gadget *gadget,
 	struct usb_udc		*udc;
 	int			ret = -ENOMEM;
 
+	printk("[long]%s[%d] name %s\n", __FUNCTION__, __LINE__, gadget->name);
+
 	udc = kzalloc(sizeof(*udc), GFP_KERNEL);
 	if (!udc)
 		goto err1;
@@ -205,7 +211,10 @@ int usb_add_gadget_udc_release(struct device *parent, struct usb_gadget *gadget,
 
 	ret = device_register(&gadget->dev);
 	if (ret)
+	{
+		printk("[long]%s[%d] name %s\n", __FUNCTION__, __LINE__, gadget->name);
 		goto err2;
+	}
 
 	device_initialize(&udc->dev);
 	udc->dev.release = usb_udc_release;
@@ -214,7 +223,10 @@ int usb_add_gadget_udc_release(struct device *parent, struct usb_gadget *gadget,
 	udc->dev.parent = parent;
 	ret = dev_set_name(&udc->dev, "%s", kobject_name(&parent->kobj));
 	if (ret)
+	{
+		printk("[long]%s[%d] name %s\n", __FUNCTION__, __LINE__, gadget->name);
 		goto err3;
+	}
 
 	udc->gadget = gadget;
 
@@ -223,7 +235,10 @@ int usb_add_gadget_udc_release(struct device *parent, struct usb_gadget *gadget,
 
 	ret = device_add(&udc->dev);
 	if (ret)
+	{
+		printk("[long]%s[%d] name %s\n", __FUNCTION__, __LINE__, gadget->name);
 		goto err4;
+	}
 
 	usb_gadget_set_state(gadget, USB_STATE_NOTATTACHED);
 
@@ -302,6 +317,8 @@ void usb_del_gadget_udc(struct usb_gadget *gadget)
 found:
 	dev_vdbg(gadget->dev.parent, "unregistering gadget\n");
 
+	dump_stack();
+	printk("[long]%s[%d] name %s\n", __FUNCTION__, __LINE__, gadget->name);
 	list_del(&udc->list);
 	mutex_unlock(&udc_lock);
 
@@ -335,7 +352,15 @@ static int udc_bind_to_driver(struct usb_udc *udc, struct usb_gadget_driver *dri
 		driver->unbind(udc->gadget);
 		goto err1;
 	}
-	usb_gadget_connect(udc->gadget);
+	/*
+	 * HACK: The Android gadget driver disconnects the gadget
+	 * on bind and expects the gadget to stay disconnected until
+	 * it calls usb_gadget_connect when userspace is ready. Remove
+	 * the call to usb_gadget_connect bellow to avoid enabling the
+	 * pullup before userspace is ready.
+	 *
+	 * usb_gadget_connect(udc->gadget);
+	 */
 
 	kobject_uevent(&udc->dev.kobj, KOBJ_CHANGE);
 	return 0;
@@ -382,14 +407,34 @@ int usb_gadget_probe_driver(struct usb_gadget_driver *driver)
 	if (!driver || !driver->bind || !driver->setup)
 		return -EINVAL;
 
+	printk("[long]%s[%d] name %s\n", __FUNCTION__, __LINE__, driver->function);
+
 	mutex_lock(&udc_lock);
 	list_for_each_entry(udc, &udc_list, list) {
+		printk("[long]%s[%d] name %s\n", __FUNCTION__, __LINE__, udc->gadget->name);
 		/* For now we take the first one */
 		if (!udc->driver)
+		{	
+#if defined(CONFIG_USB_MTK_PORT0_CHARGE)
+			if((0 == (strcmp(udc->gadget->name, "musbfsh-hdrc"))) &&
+				(0 == (strcmp(driver->function, "android_usb"))))
+			{
+				printk("[long]%s[%d] android gadget bind with port1\n", __FUNCTION__, __LINE__);
+				goto found;
+			}else
+			if((0 == (strcmp(udc->gadget->name, "musb-hdrc"))) &&
+				(0 == (strcmp(driver->function, "g_hid"))))
+			{
+				printk("[long]%s[%d] g_hid gadget bind with port0\n", __FUNCTION__, __LINE__);
+				goto found;
+			}
+#else			
 			goto found;
+#endif
+		}
 	}
 
-	pr_debug("couldn't find an available UDC\n");
+	printk("couldn't find an available UDC\n");
 	mutex_unlock(&udc_lock);
 	return -ENODEV;
 found:

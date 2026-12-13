@@ -107,6 +107,7 @@ struct usb_phy {
 			enum usb_device_speed speed);
 	int	(*notify_disconnect)(struct usb_phy *x,
 			enum usb_device_speed speed);
+	u8 id;
 };
 
 /**
@@ -183,6 +184,7 @@ usb_phy_vbus_off(struct usb_phy *x)
 
 /* for usb host and peripheral controller drivers */
 #if IS_ENABLED(CONFIG_USB_PHY)
+extern struct usb_phy *mtk_usb_get_phy(enum usb_phy_type type,u8 id);
 extern struct usb_phy *usb_get_phy(enum usb_phy_type type);
 extern struct usb_phy *devm_usb_get_phy(struct device *dev,
 	enum usb_phy_type type);

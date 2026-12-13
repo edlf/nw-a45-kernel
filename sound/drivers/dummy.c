@@ -1,4 +1,8 @@
 /*
+ * Copyright 2016 Sony Corporation
+ * File changed on 2016-01-20
+ */
+/*
  *  Dummy soundcard
  *  Copyright (c) by Jaroslav Kysela <perex@perex.cz>
  *
@@ -134,6 +138,9 @@ struct snd_dummy {
 	spinlock_t mixer_lock;
 	int mixer_volume[MIXER_ADDR_LAST+1][2];
 	int capture_source[MIXER_ADDR_LAST+1][2];
+#ifdef CONFIG_ARCH_MT8590_ICX
+	int playback_source[1][2];
+#endif
 	int iobox;
 	struct snd_kcontrol *cd_volume_ctl;
 	struct snd_kcontrol *cd_switch_ctl;
@@ -718,6 +725,11 @@ static int snd_card_dummy_pcm(struct snd_dummy *dummy, int device,
 	return 0;
 }
 
+#ifdef CONFIG_ARCH_MT8590_ICX
+#define VOL_MIN (0)
+#define VOL_MAX (100)
+#endif
+
 /*
  * mixer interface
  */
@@ -736,8 +748,13 @@ static int snd_dummy_volume_info(struct snd_kcontrol *kcontrol,
 {
 	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
 	uinfo->count = 2;
+#ifdef CONFIG_ARCH_MT8590_ICX
+	uinfo->value.integer.min = VOL_MIN;
+	uinfo->value.integer.max = VOL_MAX;
+#else
 	uinfo->value.integer.min = -50;
 	uinfo->value.integer.max = 100;
+#endif
 	return 0;
 }
  
@@ -762,6 +779,17 @@ static int snd_dummy_volume_put(struct snd_kcontrol *kcontrol,
 	int left, right;
 
 	left = ucontrol->value.integer.value[0];
+#ifdef CONFIG_ARCH_MT8590_ICX
+	if (left < VOL_MIN)
+		left = VOL_MIN;
+	if (left > VOL_MAX)
+		left = VOL_MAX;
+	right = ucontrol->value.integer.value[1];
+	if (right < VOL_MIN)
+		right = VOL_MIN;
+	if (right > VOL_MAX)
+		right = VOL_MAX;
+#else
 	if (left < -50)
 		left = -50;
 	if (left > 100)
@@ -771,6 +799,7 @@ static int snd_dummy_volume_put(struct snd_kcontrol *kcontrol,
 		right = -50;
 	if (right > 100)
 		right = 100;
+#endif
 	spin_lock_irq(&dummy->mixer_lock);
 	change = dummy->mixer_volume[addr][0] != left ||
 	         dummy->mixer_volume[addr][1] != right;
@@ -819,6 +848,40 @@ static int snd_dummy_capsrc_put(struct snd_kcontrol *kcontrol, struct snd_ctl_el
 	spin_unlock_irq(&dummy->mixer_lock);
 	return change;
 }
+
+#ifdef CONFIG_ARCH_MT8590_ICX
+#define DUMMY_PLSRC(xname, xindex, addr) \
+{ .iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = xname, .index = xindex, \
+  .info = snd_dummy_plsrc_info, \
+  .get = snd_dummy_plsrc_get, .put = snd_dummy_plsrc_put, \
+  .private_value = addr }
+
+#define snd_dummy_plsrc_info snd_ctl_boolean_mono_info
+ 
+static int snd_dummy_plsrc_get(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_dummy *dummy = snd_kcontrol_chip(kcontrol);
+	int addr = kcontrol->private_value;
+
+	spin_lock_irq(&dummy->mixer_lock);
+	ucontrol->value.integer.value[0] = dummy->playback_source[addr][0];
+	spin_unlock_irq(&dummy->mixer_lock);
+	return 0;
+}
+
+static int snd_dummy_plsrc_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_dummy *dummy = snd_kcontrol_chip(kcontrol);
+	int change, addr = kcontrol->private_value;
+	int new = ucontrol->value.integer.value[0] & 1;
+	spin_lock_irq(&dummy->mixer_lock);
+	change = dummy->playback_source[addr][0] != new;
+	dummy->playback_source[addr][0] = new;
+	spin_unlock_irq(&dummy->mixer_lock);
+	return change;
+}
+#endif
 
 static int snd_dummy_iobox_info(struct snd_kcontrol *kcontrol,
 				struct snd_ctl_elem_info *info)
@@ -882,6 +945,9 @@ DUMMY_VOLUME("Mic Volume", 0, MIXER_ADDR_MIC),
 DUMMY_CAPSRC("Mic Capture Switch", 0, MIXER_ADDR_MIC),
 DUMMY_VOLUME("CD Volume", 0, MIXER_ADDR_CD),
 DUMMY_CAPSRC("CD Capture Switch", 0, MIXER_ADDR_CD),
+#ifdef CONFIG_ARCH_MT8590_ICX
+DUMMY_PLSRC("Master Playback Switch", 0, MIXER_ADDR_MASTER),
+#endif
 {
 	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
 	.name  = "External I/O Box",

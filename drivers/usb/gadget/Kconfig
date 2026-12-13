@@ -97,6 +97,12 @@ config USB_GADGET_VBUS_DRAW
 	   This value will be used except for system-specific gadget
 	   drivers that have more specific information.
 
+config USB_GADGET_NO_VBUS_DETECT
+	boolean "No Using PMIC for Detecting Host VBUS"
+	default n
+	help
+	   Disable PMIC VBUS detecting = Y
+
 config USB_GADGET_STORAGE_NUM_BUFFERS
 	int "Number of storage pipeline buffers"
 	range 2 4
@@ -112,6 +118,19 @@ config USB_GADGET_STORAGE_NUM_BUFFERS
 	   If selecting USB_GADGET_DEBUG_FILES this value may be set by
 	   a module parameter as well.
 	   If unsure, say 2.
+
+config USB_CAN_SLEEP_CONNECTING
+	boolean "Can enter to DeepSleep during connected USB"
+	default n
+	help
+		Enable/Disable entering to DeepSleep during connected USB.
+
+config ENABLE_UAC_DSD256
+	boolean "SELECT DSD256 of UAC enable/disable"
+	default n
+	help
+		Enable/Disable entering toSELECT DSD256 of UAC.
+
 
 #
 # USB Peripheral Controller Support
@@ -818,6 +837,24 @@ config USB_G_PRINTER
 	  For more information, see Documentation/usb/gadget_printer.txt
 	  which includes sample code for accessing the device file.
 
+config USB_G_ANDROID
+	boolean "Android Composite Gadget"
+	select USB_F_ACM
+	select USB_LIBCOMPOSITE
+	select USB_U_SERIAL
+	help
+	  The Android Composite Gadget supports multiple USB
+	  functions: adb, acm, mass storage, mtp, accessory
+	  and rndis.
+	  Each function can be configured and enabled/disabled
+	  dynamically from userspace through a sysfs interface.
+
+config USB_ANDROID_RNDIS_DWORD_ALIGNED
+	boolean "Use double word aligned"
+	depends on USB_G_ANDROID
+	help
+		Provides dword aligned for DMA controller.
+
 if TTY
 
 config USB_CDC_COMPOSITE
@@ -971,5 +1008,26 @@ config USB_G_WEBCAM
 	  dynamically linked module called "g_webcam".
 
 endchoice
+
+config MTK_MULTI_STORAGE_SUPPORT
+	bool "MTK_MULTI_STORAGE_SUPPORT"
+	help
+	   Support more than 1 SD card Path is  \Sdcard and \Sdcard\Sdcard2
+	   One card must be always exist \sdcard,  Some write app can save to
+	   one of cards storage. Camera,recorder,browser,BT,ATV,CMMB Mount
+	   service  can mount multi-storage Media scan will scan all media in
+	   both cards File manager can view all cards Usb mass storage for
+	   two card is the same behavior mount/umount at same time Setting
+	   provide user to select which card want to write
+
+config MTK_OWNER_SDCARD_ONLY_SUPPORT
+	bool "MTK_OWNER_SDCARD_ONLY_SUPPORT"
+	help
+	   MTK_OWNER_SDCARD_ONLY_SUPPORT =yes, means it will enable MTK
+	   Multiuser for External SDcard solution.
+
+config MTK_BICR_SUPPORT
+	bool "MTK_BICR_SUPPORT"
+	help
 
 endif # USB_GADGET

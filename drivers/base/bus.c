@@ -1,13 +1,25 @@
 /*
+ * Copyright 2016 Sony Corporation
+ * File changed on 2016-01-20
+ */
+/*
  * bus.c - bus driver management
  *
  * Copyright (c) 2002-3 Patrick Mochel
  * Copyright (c) 2002-3 Open Source Development Labs
  * Copyright (c) 2007 Greg Kroah-Hartman <gregkh@suse.de>
  * Copyright (c) 2007 Novell Inc.
+ * Copyright 2015 Sony Corporation.
+ *  Author: Sony Corporation.
  *
  * This file is released under the GPLv2
  *
+ */
+
+/*
+ * ChangeLog:
+ *   2015 changed by Sony Corporation
+ *     Add SONY sound platform features.
  */
 
 #include <linux/device.h>
@@ -520,6 +532,49 @@ out_put:
 	return error;
 }
 
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+int bus_probe_device_no_driver(struct device *dev, int attach_status)
+{	const char driver_not_match[]="DRIVER=ICX_DRIVER_NOT_MATCH";
+	const char device_attach_status[]="DEVICE_ATTACH_STATUS=%d";
+
+#define BUS_PROBE_DEVICE_NO_DRIVER_ENVP_DRIVER		(0)
+#define BUS_PROBE_DEVICE_NO_DRIVER_ENVP_STATUS		(1)
+#define BUS_PROBE_DEVICE_NO_DRIVER_ENVP_NULL		(2)
+#define BUS_PROBE_DEVICE_NO_DRIVER_ENVP_NUM		(3)
+
+	struct env_vars {
+		char	driver[sizeof(driver_not_match)];
+		char	status[sizeof(device_attach_status)+sizeof(int)*3];
+		char	*envp[BUS_PROBE_DEVICE_NO_DRIVER_ENVP_NUM];
+	};
+	struct	env_vars	*temp;
+	int	result;
+	int	ret;
+
+	result = 0;
+	temp = (struct env_vars*)kzalloc(sizeof(*temp), GFP_KERNEL);
+	if (temp == NULL) {
+		dev_err(dev, "Not enough memory to build not_match uevent message.\n");
+		return -ENOMEM;
+	}
+
+	memcpy(&(temp->driver[0]), driver_not_match, sizeof(temp->driver));
+	temp->driver[sizeof(temp->driver)-1] = 0;
+	snprintf(&(temp->status[0]), sizeof(temp->status), device_attach_status, attach_status);
+	/* build envp table. */
+	temp->envp[BUS_PROBE_DEVICE_NO_DRIVER_ENVP_DRIVER] = &(temp->driver[0]);
+	temp->envp[BUS_PROBE_DEVICE_NO_DRIVER_ENVP_STATUS] = &(temp->status[0]);
+	temp->envp[BUS_PROBE_DEVICE_NO_DRIVER_ENVP_NULL] = NULL;
+	ret = kobject_uevent_env(&(dev->kobj), KOBJ_CHANGE, temp->envp);
+	if (ret != 0) {
+		dev_err(dev, "Not enough memory to send not_match_uevent. ret=%d\n", ret);
+		result = ret;
+	}
+	kfree(temp);
+	return result;
+}
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX) */
+
 /**
  * bus_probe_device - probe drivers for a new device
  * @dev: device to probe
@@ -537,6 +592,18 @@ void bus_probe_device(struct device *dev)
 
 	if (bus->p->drivers_autoprobe) {
 		ret = device_attach(dev);
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+		/* always do */ {
+			if (ret <= 0) {
+				/* Not matched driver or some error happen at probe. */
+				const char usb_bus_name[]="usb";
+				if (((bus->name) != NULL) && (strcmp(bus->name, usb_bus_name) == 0)) {
+					/* There is(are) no usb driver for device. */
+					bus_probe_device_no_driver(dev, ret);
+				}
+			}
+		}
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX) */
 		WARN_ON(ret < 0);
 	}
 

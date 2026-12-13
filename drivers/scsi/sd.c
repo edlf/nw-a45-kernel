@@ -1,6 +1,13 @@
 /*
+ * Copyright 2016 Sony Corporation
+ * File changed on 2016-01-20
+ */
+/*
  *      sd.c Copyright (C) 1992 Drew Eckhardt
  *           Copyright (C) 1993, 1994, 1995, 1999 Eric Youngdale
+ *
+ *           Copyright 2015 Sony Corporation.
+ *           Author: Sony Corporation.
  *
  *      Linux scsi disk driver
  *              Initial versions: Drew Eckhardt
@@ -32,6 +39,12 @@
  *	than the level indicated above to trigger output.	
  */
 
+/*
+ * ChangeLog:
+ *   2015 changed by Sony Corporation
+ *     Implement ICX platform features.
+ */
+
 #include <linux/module.h>
 #include <linux/fs.h>
 #include <linux/kernel.h>
@@ -53,6 +66,11 @@
 #include <linux/pm_runtime.h>
 #include <asm/uaccess.h>
 #include <asm/unaligned.h>
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+#include <linux/kobject.h>
+#include <linux/types.h>
+#include <linux/moduleparam.h>
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
 
 #include <scsi/scsi.h>
 #include <scsi/scsi_cmnd.h>
@@ -130,6 +148,30 @@ static const char *sd_cache_types[] = {
 	"write through", "none", "write back",
 	"write back, no read (daft)"
 };
+
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+
+#define SCSI_ASC_NOT_READY_TO_READY	(0x28)
+#define SCSI_ASC_MEDIA_NOT_PRESENT	(0x3A)
+
+/*! original default 100 * 1000 (100 * HZ) */
+#define	SCSI_SD_SPINUP_TIME_MS		(1000)
+/*! original default 5 * 1000 ( 5 * HZ) */
+#define	SCSI_SD_SPINUP_TIME_UA_MS	(1000)
+
+/*! original default 2 * 1000  */
+#define	SCSI_SD_POLL_MS	(500)
+
+static uint	sd_spinup_time_ms = SCSI_SD_SPINUP_TIME_MS;
+module_param_named(spinup_time_ms, sd_spinup_time_ms, uint, 0644);
+
+static uint	sd_spinup_time_ua_ms = SCSI_SD_SPINUP_TIME_UA_MS;
+module_param_named(spinup_time_ua_ms, sd_spinup_time_ua_ms, uint, 0644);
+
+static uint	sd_poll_ms = SCSI_SD_POLL_MS;
+module_param_named(poll_ms, sd_poll_ms, uint, 0644);
+
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
 
 static ssize_t
 sd_store_cache_type(struct device *dev, struct device_attribute *attr,
@@ -1251,6 +1293,154 @@ static int sd_getgeo(struct block_device *bdev, struct hd_geometry *geo)
 	return 0;
 }
 
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+
+static int sd_media_notify_uevent(struct scsi_disk *sdkp)
+{	enum sd_media_notify_envp {
+		SD_MEDIA_NOTIFY_ENVP_MEDIA_NOTIFY = 0,
+		SD_MEDIA_NOTIFY_ENVP_REMOVABLE,
+		SD_MEDIA_NOTIFY_ENVP_PRESENT_PREV,
+		SD_MEDIA_NOTIFY_ENVP_PRESENT,
+		SD_MEDIA_NOTIFY_ENVP_NULL,
+		SD_MEDIA_NOTIFY_ENVP_NUM,
+	};
+
+#define	FORMAT_ADDS_NUM		(sizeof(long)*3)
+#define	FORMAT_ADDS_PRESENT	(8 /* maximum string length in symbol_present */)
+
+	const char *symbol_present[SCSI_MEDIA_NOTIFY_PRESENT_ALL]={
+						      /*012345678 */
+		[SCSI_MEDIA_NOTIFY_PRESENT_REMOVED] =  "removed",
+		[SCSI_MEDIA_NOTIFY_PRESENT_INSERTED] = "inserted",
+		[SCSI_MEDIA_NOTIFY_PRESENT_UNKNOWN] =  "unknown"
+	};
+
+	const char format_media_notify[]="MEDIA_NOTIFY=1";
+	const char format_removable[]="REMOVABLE=%u";
+	const char format_present_prev[]="PRESENT_PREV=%s";
+	const char format_present[]="PRESENT=%s";
+
+#define	ALIGN_UP_N(a,n)	((((a)+(n)-1) / (n)) * (n))
+
+	struct sd_media_notify_envp_buf {
+		char	media_notify[ALIGN_UP_N((sizeof(format_media_notify)+FORMAT_ADDS_NUM), sizeof(long))];
+		char	removable[   ALIGN_UP_N((sizeof(format_removable)+FORMAT_ADDS_NUM), sizeof(long))];
+		char	present_prev[ALIGN_UP_N((sizeof(format_present_prev)+FORMAT_ADDS_PRESENT), sizeof(long))];
+		char	present     [ALIGN_UP_N((sizeof(format_present)     +FORMAT_ADDS_PRESENT), sizeof(long))];
+	};
+
+	int	result = 0;
+	int	ret;
+
+	struct scsi_device		*sdp = sdkp->device;
+	struct gendisk			*disk = sdkp->disk;
+	char				*envp[SD_MEDIA_NOTIFY_ENVP_NUM];
+	struct sd_media_notify_envp_buf	*buf;
+
+	buf = kzalloc(sizeof(*buf), GFP_KERNEL);
+	if (!buf) {
+		pr_err("%s: Not enough memory. disk_name=%s, present=%u\n",
+			__func__, disk->disk_name, sdkp->media_notify_present
+		);
+		return -ENOMEM;
+	}
+	envp[SD_MEDIA_NOTIFY_ENVP_MEDIA_NOTIFY] = &(buf->media_notify[0]);
+	envp[SD_MEDIA_NOTIFY_ENVP_REMOVABLE] =    &(buf->removable[0]);
+	envp[SD_MEDIA_NOTIFY_ENVP_PRESENT_PREV] = &(buf->present_prev[0]);
+	envp[SD_MEDIA_NOTIFY_ENVP_PRESENT] =      &(buf->present[0]);
+	envp[SD_MEDIA_NOTIFY_ENVP_NULL] =          NULL;
+	snprintf(buf->media_notify, sizeof(buf->media_notify), format_media_notify);
+	snprintf(buf->removable, sizeof(buf->removable), format_removable, sdp->removable);
+	snprintf(buf->present_prev, sizeof(buf->present_prev),
+		format_present_prev, symbol_present[sdkp->media_notify_present_prev]
+	);
+	snprintf(buf->present,      sizeof(buf->present),
+		format_present, symbol_present[sdkp->media_notify_present]
+	);
+	ret = kobject_uevent_env(&(disk_to_dev(disk)->kobj), KOBJ_CHANGE, envp);
+	if (ret != 0) {
+		pr_err("%s: Fail to event. disk_name=%s, present=%u\n",
+			__func__, disk->disk_name, sdkp->media_notify_present
+		);
+		result = ret;
+	}
+	kfree(buf);
+	return result;
+}
+
+static int sd_ioctl_get_media_notify(struct scsi_disk *sdkp, unsigned int cmd, void __user *p)
+{	int		result;
+	unsigned long	flags;
+	unsigned	changed;
+	unsigned	present;
+
+	struct scsi_ioctl_get_media_notify	mn;
+	struct scsi_device *sdp = sdkp->device;
+
+
+	result = 0 /* No error. */;
+	if (!access_ok(VERIFY_READ, p, sizeof(mn))) {
+		pr_err("%s: Invalid pointer violates read. p=0x%p\n", __func__, p);
+		result = -EFAULT;
+		goto out;
+	}
+	if (!access_ok(VERIFY_WRITE, p, sizeof(mn))) {
+		pr_err("%s: Invalid pointer volates write. p=0x%p\n", __func__, p);
+		result = -EFAULT;
+		goto out;
+	}
+	if (copy_from_user(&mn, p, sizeof(mn)) != 0) {
+		pr_err("%s: Invalid pointer volates copy from. p=0x%p\n", __func__, p);
+		result = -EFAULT;
+		goto out;
+	}
+	if (mn.length != sizeof(mn)) {
+		pr_err("%s: structure length is not match. p=0x%p, length=%u\n", __func__, p, mn.length);
+		result = -EINVAL;
+		goto out;
+	}
+	switch (mn.op) {
+		case SCSI_IOCTL_GET_MEDIA_NOTIFY_OP_PEEK:
+			spin_lock_irqsave(&(sdkp->lock_media_notify), flags);
+			changed = SCSI_IOCTL_GET_MEDIA_NOTIFY_CHANGED_NO;
+			if (test_bit(SCSI_MEDIA_NOTIFY_FLAGS_CHANGED, &(sdp->media_notify_flags))) {
+				changed = SCSI_IOCTL_GET_MEDIA_NOTIFY_CHANGED_YES;
+			}
+			mn.changed = changed;
+			mn.removable = sdp->removable;
+			mn.present_prev = sdkp->media_notify_present_prev;
+			mn.present =      sdkp->media_notify_present;
+			spin_unlock_irqrestore(&(sdkp->lock_media_notify), flags);
+			break;
+		case SCSI_IOCTL_GET_MEDIA_NOTIFY_OP_TEST_AND_CLEAR:
+			spin_lock_irqsave(&(sdkp->lock_media_notify), flags);
+			changed = SCSI_IOCTL_GET_MEDIA_NOTIFY_CHANGED_NO;
+			if (test_and_clear_bit(SCSI_MEDIA_NOTIFY_FLAGS_CHANGED, &(sdp->media_notify_flags))) {
+				changed = SCSI_IOCTL_GET_MEDIA_NOTIFY_CHANGED_YES;
+			}
+			mn.changed = changed;
+			mn.removable = sdp->removable;
+			mn.present_prev = sdkp->media_notify_present_prev;
+			present =         sdkp->media_notify_present;
+			mn.present =      present;
+			sdkp->media_notify_present_prev = present;
+			spin_unlock_irqrestore(&(sdkp->lock_media_notify), flags);
+			break;
+		default:
+			pr_err("%s: Unknown op code. p=0x%p, op=%u\n", __func__, p, mn.op);
+			result = -EINVAL;
+			goto out;
+	}
+	if (copy_to_user(p, &mn, sizeof(mn)) != 0) {
+		pr_err("%s: Invalid pointer volates copy to. p=0x%p\n", __func__, p);
+		result = -EFAULT;
+		goto out;
+	}
+out:
+	return result;
+}
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
+
 /**
  *	sd_ioctl - process an ioctl
  *	@inode: only i_rdev/i_bdev members may be used
@@ -1302,6 +1492,11 @@ static int sd_ioctl(struct block_device *bdev, fmode_t mode,
 		case SCSI_IOCTL_GET_BUS_NUMBER:
 			error = scsi_ioctl(sdp, cmd, p);
 			break;
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+		case SCSI_IOCTL_GET_MEDIA_NOTIFY:
+			error = sd_ioctl_get_media_notify(sdkp, cmd, p);
+			break;
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
 		default:
 			error = scsi_cmd_blk_ioctl(bdev, mode, cmd, p);
 			if (error != -ENOTTY)
@@ -1313,6 +1508,8 @@ out:
 	return error;
 }
 
+#if (!defined(CONFIG_ARCH_MT8590_ICX))
+/* MTK released source. */
 static void set_media_not_present(struct scsi_disk *sdkp)
 {
 	if (sdkp->media_present)
@@ -1323,7 +1520,38 @@ static void set_media_not_present(struct scsi_disk *sdkp)
 		sdkp->capacity = 0;
 	}
 }
+#else /* (!defined(CONFIG_ARCH_MT8590_ICX)) */
+/* ICX platform implement. */
+static void set_media_not_present(struct scsi_disk *sdkp, uint8_t sense_key)
+{
+	bool	changed = false;
+	if (sdkp->media_present) {
+		sdkp->device->changed = 1;
+		changed = true;
+	}
 
+	if (sdkp->device->removable) {
+		unsigned long		flags;
+		struct scsi_device	*sdp;
+		sdkp->media_present = 0;
+		sdkp->capacity = 0;
+
+		spin_lock_irqsave(&(sdkp->lock_media_notify), flags);
+		sdkp->media_notify_present = SCSI_MEDIA_NOTIFY_PRESENT_REMOVED;
+		sdp = sdkp->device;
+		if ((changed) || (sense_key == UNIT_ATTENTION)) {
+			set_bit(SCSI_MEDIA_NOTIFY_FLAGS_CHANGED, &(sdp->media_notify_flags));
+		}
+		spin_unlock_irqrestore(&(sdkp->lock_media_notify), flags);
+		if ((changed) || (sense_key == UNIT_ATTENTION)) {
+			sd_media_notify_uevent(sdkp);
+		}
+	}
+}
+#endif /* (!defined(CONFIG_ARCH_MT8590_ICX)) */
+
+#if (!defined(CONFIG_ARCH_MT8590_ICX))
+/* MTK released source. */
 static int media_not_present(struct scsi_disk *sdkp,
 			     struct scsi_sense_hdr *sshdr)
 {
@@ -1342,7 +1570,32 @@ static int media_not_present(struct scsi_disk *sdkp,
 	}
 	return 0;
 }
+#else /* (!defined(CONFIG_ARCH_MT8590_ICX)) */
+/* ICX platform implement. */
+static int media_not_present(struct scsi_disk *sdkp,
+			     struct scsi_sense_hdr *sshdr)
+{
+	if (!scsi_sense_valid(sshdr))
+		return 0;
 
+	/* not invoked for commands that could return deferred errors */
+	switch (sshdr->sense_key) {
+	case UNIT_ATTENTION:
+	case NOT_READY:
+		/* medium not present */
+		if (    (sshdr->asc == SCSI_ASC_MEDIA_NOT_PRESENT)
+		     || (sshdr->asc == SCSI_ASC_NOT_READY_TO_READY)
+		) {
+			set_media_not_present(sdkp, sshdr->sense_key);
+			return 1;
+		}
+	}
+	return 0;
+}
+#endif /* (!defined(CONFIG_ARCH_MT8590_ICX)) */
+
+#if (!defined(CONFIG_ARCH_MT8590_ICX))
+/* MTK released source. */
 /**
  *	sd_check_events - check media events
  *	@disk: kernel device descriptor
@@ -1418,6 +1671,101 @@ out:
 	return retval;
 }
 
+#else /* (!defined(CONFIG_ARCH_MT8590_ICX)) */
+/* ICX platform implement. */
+/**
+ *	sd_check_events - check media events
+ *	@disk: kernel device descriptor
+ *	@clearing: disk events currently being cleared
+ *
+ *	Returns mask of DISK_EVENT_*.
+ *
+ *	Note: this function is invoked from the block subsystem.
+ **/
+static unsigned int sd_check_events(struct gendisk *disk, unsigned int clearing)
+{
+	struct scsi_disk *sdkp = scsi_disk(disk);
+	struct scsi_device *sdp = sdkp->device;
+	struct scsi_sense_hdr *sshdr = NULL;
+	int retval;
+
+	SCSI_LOG_HLQUEUE(3, sd_printk(KERN_INFO, sdkp, "sd_check_events\n"));
+
+	/*
+	 * If the device is offline, don't send any commands - just pretend as
+	 * if the command failed.  If the device ever comes back online, we
+	 * can deal with it then.  It is only because of unrecoverable errors
+	 * that we would ever take a device offline in the first place.
+	 */
+	if (!scsi_device_online(sdp)) {
+		set_media_not_present(sdkp, NOT_READY);
+		goto out;
+	}
+
+	/*
+	 * Using TEST_UNIT_READY enables differentiation between drive with
+	 * no cartridge loaded - NOT READY, drive with changed cartridge -
+	 * UNIT ATTENTION, or with same cartridge - GOOD STATUS.
+	 *
+	 * Drives that auto spin down. eg iomega jaz 1G, will be started
+	 * by sd_spinup_disk() from sd_revalidate_disk(), which happens whenever
+	 * sd_revalidate() is called.
+	 */
+	retval = -ENODEV;
+
+	if (scsi_block_when_processing_errors(sdp)) {
+		sshdr  = kzalloc(sizeof(*sshdr), GFP_KERNEL);
+		retval = scsi_test_unit_ready(sdp, SD_TIMEOUT, SD_MAX_RETRIES,
+					      sshdr);
+	}
+
+	/* failed to execute TUR, assume media not present */
+	if (host_byte(retval)) {
+		set_media_not_present(sdkp, sshdr->sense_key);
+		goto out;
+	}
+
+	if (media_not_present(sdkp, sshdr))
+		goto out;
+
+	/* always do */ {
+		bool		changed = false;
+		unsigned long	flags;
+
+		/*
+		 * For removable scsi disk we have to recognise the presence
+		 * of a disk in the drive.
+		 */
+		if (!sdkp->media_present) {
+			sdp->changed = 1;
+			changed = true;
+		}
+		sdkp->media_present = 1;
+		spin_lock_irqsave(&(sdkp->lock_media_notify), flags);
+		sdkp->media_notify_present = SCSI_MEDIA_NOTIFY_PRESENT_INSERTED;
+		sdp = sdkp->device;
+		if ((changed) || (sshdr->sense_key == UNIT_ATTENTION)) {
+			set_bit(SCSI_MEDIA_NOTIFY_FLAGS_CHANGED, &(sdp->media_notify_flags));
+		}
+		spin_unlock_irqrestore(&(sdkp->lock_media_notify), flags);
+		if ((changed) || (sshdr->sense_key == UNIT_ATTENTION)) {
+			sd_media_notify_uevent(sdkp);
+		}
+	}
+out:
+	/*
+	 * sdp->changed is set under the following conditions:
+	 *
+	 *	Medium present state has changed in either direction.
+	 *	Device has indicated UNIT_ATTENTION.
+	 */
+	kfree(sshdr);
+	retval = sdp->changed ? DISK_EVENT_MEDIA_CHANGE : 0;
+	sdp->changed = 0;
+	return retval;
+}
+#endif /* (!defined(CONFIG_ARCH_MT8590_ICX)) */
+
 static int sd_sync_cache(struct scsi_disk *sdkp)
 {
 	int retries, res;
@@ -1448,6 +1796,8 @@ static int sd_sync_cache(struct scsi_disk *sdkp)
 		if (driver_byte(res) & DRIVER_SENSE)
 			sd_print_sense_hdr(sdkp, &sshdr);
 	}
+	
+	if (sdp->removable && !sdkp->media_present) res = 0;
 
 	if (res)
 		return -EIO;
@@ -1754,16 +2104,30 @@ sd_spinup_disk(struct scsi_disk *sdkp)
 			 * doesn't have any media in it, don't bother
 			 * with any more polling.
 			 */
+			/*
 			if (media_not_present(sdkp, &sshdr))
 				return;
+			 */
 
 			if (the_result)
 				sense_valid = scsi_sense_valid(&sshdr);
 			retries++;
-		} while (retries < 3 && 
-			 (!scsi_status_is_good(the_result) ||
+			if(!scsi_status_is_good(the_result) ||
 			  ((driver_byte(the_result) & DRIVER_SENSE) &&
-			  sense_valid && sshdr.sense_key == UNIT_ATTENTION)));
+			  sense_valid && sshdr.sense_key == UNIT_ATTENTION)) {
+				msleep(100);
+			} else {
+				break;
+			}
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+			if (signal_pending(current)) {
+				/* Some one signal me while spinning up. */
+				/* Break loop, but we doesn't determinate error code. */
+				break;
+			}
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
+
+		} while (retries < 5);
 
 		if ((driver_byte(the_result) & DRIVER_SENSE) == 0) {
 			/* no sense, TUR either succeeded or failed
@@ -1803,7 +2167,11 @@ sd_spinup_disk(struct scsi_disk *sdkp)
 						 NULL, 0, &sshdr,
 						 SD_TIMEOUT, SD_MAX_RETRIES,
 						 NULL);
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+				spintime_expire = jiffies + msecs_to_jiffies(sd_spinup_time_ms);
+#else /* (defined(CONFIG_ARCH_MT8590_ICX)) */
 				spintime_expire = jiffies + 100 * HZ;
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
 				spintime = 1;
 			}
 			/* Wait 1 second for next try */
@@ -1819,7 +2187,11 @@ sd_spinup_disk(struct scsi_disk *sdkp)
 				sshdr.sense_key == UNIT_ATTENTION &&
 				sshdr.asc == 0x28) {
 			if (!spintime) {
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+				spintime_expire = jiffies + msecs_to_jiffies(sd_spinup_time_ua_ms);
+#else /* (defined(CONFIG_ARCH_MT8590_ICX)) */
 				spintime_expire = jiffies + 5 * HZ;
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
 				spintime = 1;
 			}
 			/* Wait 1 second for next try */
@@ -1886,6 +2258,8 @@ static int sd_read_protection_type(struct scsi_disk *sdkp, unsigned char *buffer
 	return ret;
 }
 
+#if (!defined(CONFIG_ARCH_MT8590_ICX))
+/* MTK released source. */
 static void read_capacity_error(struct scsi_disk *sdkp, struct scsi_device *sdp,
 			struct scsi_sense_hdr *sshdr, int sense_valid,
 			int the_result)
@@ -1911,6 +2285,35 @@ static void read_capacity_error(struct scsi_disk *sdkp, struct scsi_device *sdp,
 	 */
 	sdkp->capacity = 0; /* unknown mapped to zero - as usual */
 }
+
+#else /* (!defined(CONFIG_ARCH_MT8590_ICX)) */
+/* ICX platform implement. */
+static void read_capacity_error(struct scsi_disk *sdkp, struct scsi_device *sdp,
+			struct scsi_sense_hdr *sshdr, int sense_valid,
+			int the_result)
+{
+	sd_print_result(sdkp, the_result);
+	if (driver_byte(the_result) & DRIVER_SENSE)
+		sd_print_sense_hdr(sdkp, sshdr);
+	else
+		sd_printk(KERN_NOTICE, sdkp, "Sense not available.\n");
+
+	/*
+	 * Set dirty bit for removable devices if not ready -
+	 * sometimes drives will not report this properly.
+	 */
+	if (sdp->removable &&
+	    sense_valid && sshdr->sense_key == NOT_READY)
+		set_media_not_present(sdkp, sshdr->sense_key);
+
+	/*
+	 * We used to set media_present to 0 here to indicate no media
+	 * in the drive, but some drives fail read capacity even with
+	 * media present, so we can't do that.
+	 */
+	sdkp->capacity = 0; /* unknown mapped to zero - as usual */
+}
+#endif /* (!defined(CONFIG_ARCH_MT8590_ICX)) */
 
 #define RC16_LEN 32
 #if RC16_LEN > SD_BUF_SIZE
@@ -2836,6 +3239,13 @@ static void sd_probe_async(void *data, async_cookie_t cookie)
 	sdkp->ATO = 0;
 	sdkp->first_scan = 1;
 	sdkp->max_medium_access_timeouts = SD_MAX_MEDIUM_TIMEOUTS;
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+	spin_lock_init(&(sdkp->lock_media_notify));
+	sdp->media_notify_flags = 0;
+	set_bit(SCSI_MEDIA_NOTIFY_FLAGS_CHANGED, &(sdp->media_notify_flags));
+	sdkp->media_notify_present_prev = SCSI_MEDIA_NOTIFY_PRESENT_UNKNOWN;
+	sdkp->media_notify_present =      SCSI_MEDIA_NOTIFY_PRESENT_UNKNOWN;
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
 
 	sd_revalidate_disk(gd);
 
@@ -2851,6 +3261,12 @@ static void sd_probe_async(void *data, async_cookie_t cookie)
 
 	blk_pm_runtime_init(sdp->request_queue, dev);
 	add_disk(gd);
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+	if (!disk_set_poll_msecs(gd, sd_poll_ms)) {
+		pr_err("%s: Fail to set polling interval.\n", __func__);
+		/* but we do no more care. */
+	}
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
 	if (sdkp->capacity)
 		sd_dif_config_host(sdkp);
 

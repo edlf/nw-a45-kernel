@@ -1,4 +1,8 @@
 /*
+ * Copyright 2016 Sony Corporation
+ * File changed on 2016-01-20
+ */
+/*
  *   32bit -> 64bit ioctl wrapper for PCM API
  *   Copyright (c) by Takashi Iwai <tiwai@suse.de>
  *
@@ -468,7 +472,7 @@ static long snd_pcm_ioctl_compat(struct file *file, unsigned int cmd, unsigned l
 	struct snd_pcm_file *pcm_file;
 	struct snd_pcm_substream *substream;
 	void __user *argp = compat_ptr(arg);
-
+	printk("[USB]%s:%d\n", __FUNCTION__, __LINE__);
 	pcm_file = file->private_data;
 	if (! pcm_file)
 		return -ENOTTY;

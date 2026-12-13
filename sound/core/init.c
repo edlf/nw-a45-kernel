@@ -1,4 +1,8 @@
 /*
+ * Copyright 2016 Sony Corporation
+ * File changed on 2016-01-20
+ */
+/*
  *  Initialization routines
  *  Copyright (c) by Jaroslav Kysela <perex@perex.cz>
  *

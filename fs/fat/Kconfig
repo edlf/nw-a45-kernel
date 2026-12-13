@@ -98,3 +98,11 @@ config FAT_DEFAULT_IOCHARSET
 
 	  Enable any character sets you need in File Systems/Native Language
 	  Support.
+
+config FAT_DISABLE_DIRTY_MARKING
+	bool "Disable dirty marking"
+	depends on MSDOS_FS || VFAT_FS
+	default n
+	help
+	  If you want to disable dirty marking, you should say
+	  Y here.

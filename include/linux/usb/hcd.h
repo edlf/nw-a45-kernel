@@ -22,6 +22,7 @@
 #ifdef __KERNEL__
 
 #include <linux/rwsem.h>
+#include <linux/usb.h>
 
 #define MAX_TOPO_LEVEL		6
 
@@ -360,6 +361,9 @@ struct hc_driver {
 	int	(*find_raw_port_number)(struct usb_hcd *, int);
 };
 
+#if (defined(USB_HOST_QMU_ENABLE) || defined(USB11_HOST_QMU_ENABLE))
+int usb_hcd_link_going_urb_to_ep(struct urb *urb);
+#endif
 extern int usb_hcd_link_urb_to_ep(struct usb_hcd *hcd, struct urb *urb);
 extern int usb_hcd_check_unlink_urb(struct usb_hcd *hcd, struct urb *urb,
 		int status);

@@ -1,12 +1,23 @@
+/*
+ * Copyright 2016 Sony Corporation
+ * File changed on 2016-01-20
+ */
 #ifndef __LINUX_USB_H
 #define __LINUX_USB_H
 
 #include <linux/mod_devicetable.h>
 #include <linux/usb/ch9.h>
 
+#define USB_URB_TASKLET_CB 0
+#if USB_URB_TASKLET_CB
+#include <linux/interrupt.h>
+#endif
+
 #define USB_MAJOR			180
 #define USB_DEVICE_MAJOR		189
 
+#define USB_HOST_QMU_ENABLE 
+#define USB11_HOST_QMU_ENABLE 
 
 #ifdef __KERNEL__
 
@@ -65,6 +76,9 @@ struct usb_host_endpoint {
 	struct usb_endpoint_descriptor		desc;
 	struct usb_ss_ep_comp_descriptor	ss_ep_comp;
 	struct list_head		urb_list;
+#if (defined(USB_HOST_QMU_ENABLE) || defined(USB11_HOST_QMU_ENABLE))
+	struct list_head		urb_going_list;
+	#endif
 	void				*hcpriv;
 	struct ep_device		*ep_dev;	/* For sysfs info */
 
@@ -1176,6 +1190,11 @@ extern int usb_disabled(void);
 #define URB_DMA_SG_COMBINED	0x00400000	/* S-G entries were combined */
 #define URB_ALIGNED_TEMP_BUFFER	0x00800000	/* Temp buffer was alloc'd */
 
+//Added for DMA Mode1 ReqMode0/1 for unknown/known size class driver
+#define URB_RX_REQ_MODE0_ENABLE	0x01000000	/* Enable DMA Rx ReqMode1 with the URB */
+#define URB_RX_REQ_MODE1_ENABLE	0x02000000	/* Enable DMA Rx ReqMode1 with the URB */
+//Added for DMA Mode1 ReqMode0/1 for unknown/known size class driver
+
 struct usb_iso_packet_descriptor {
 	unsigned int offset;
 	unsigned int length;		/* expected length */
@@ -1389,7 +1408,6 @@ struct urb {
 	atomic_t use_count;		/* concurrent submissions counter */
 	atomic_t reject;		/* submissions will fail */
 	int unlinked;			/* unlink error code */
-
 	/* public: documented fields in the urb that can be used by drivers */
 	struct list_head urb_list;	/* list head for use by the urb's
 					 * current owner */
@@ -1417,6 +1435,9 @@ struct urb {
 	int error_count;		/* (return) number of ISO errors */
 	void *context;			/* (in) context for completion */
 	usb_complete_t complete;	/* (in) completion routine */
+	#if USB_URB_TASKLET_CB
+	struct tasklet_struct tasklet;
+	#endif
 	struct usb_iso_packet_descriptor iso_frame_desc[0];
 					/* (in) ISO ONLY */
 };
@@ -1637,7 +1658,11 @@ extern int usb_driver_set_configuration(struct usb_device *udev, int config);
  * USB identifies 5 second timeouts, maybe more in a few cases, and a few
  * slow devices (like some MGE Ellipse UPSes) actually push that limit.
  */
+#if (defined(CONFIG_USB_MTK_DOUBLEHUB_THREAD))   
+#define USB_CTRL_GET_TIMEOUT	1000
+#else
 #define USB_CTRL_GET_TIMEOUT	5000
+#endif
 #define USB_CTRL_SET_TIMEOUT	5000
 
 

@@ -362,6 +362,20 @@ config BATTERY_GOLDFISH
 	  Say Y to enable support for the battery and AC power in the
 	  Goldfish emulator.
 
+config ICX_PM_HELPER
+	tristate "ICX OM helper driver"
+	depends on ARCH_MT8590_ICX
+	default y
+	help
+	  Say Y to enable SONY ICX platform power management helper driver.
+
+config CHARGER_BQ24262_WMPORT
+	tristate "BQ24262 battery charger with WM-PORT driver."
+	depends on ARCH_MT8590_ICX
+	default n
+	help
+	  Say Y to enable SONY ICX platform BQ24262 battery charger with WM-PORT.
+
 source "drivers/power/reset/Kconfig"
 
 endif # POWER_SUPPLY

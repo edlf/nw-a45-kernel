@@ -183,7 +183,9 @@ static int usb_parse_endpoint(struct device *ddev, int cfgno, int inum,
 
 	memcpy(&endpoint->desc, d, n);
 	INIT_LIST_HEAD(&endpoint->urb_list);
-
+	#if (defined(USB_HOST_QMU_ENABLE) || defined(USB11_HOST_QMU_ENABLE))
+	INIT_LIST_HEAD(&endpoint->urb_going_list);
+	#endif
 	/* Fix up bInterval values outside the legal range. Use 32 ms if no
 	 * proper value can be guessed. */
 	i = 0;		/* i = min, j = max, n = default */

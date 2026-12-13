@@ -1,4 +1,8 @@
 /*
+ * Copyright 2016 Sony Corporation
+ * File changed on 2016-01-20
+ */
+/*
  * hid.c -- HID Composite driver
  *
  * Based on multi.c
@@ -19,13 +23,14 @@
 #include <linux/usb/composite.h>
 
 #include "gadget_chips.h"
-#define DRIVER_DESC		"HID Gadget"
-#define DRIVER_VERSION		"2010/03/16"
+#define DRIVER_DESC_PRODUCT			"Sony Audio Charger Port"
+#define DRIVER_DESC_MANUFACTURER	"Sony Corporation"
+#define DRIVER_VERSION	(0x0100)
 
 /*-------------------------------------------------------------------------*/
 
-#define HIDG_VENDOR_NUM		0x0525	/* XXX NetChip */
-#define HIDG_PRODUCT_NUM	0xa4ac	/* Linux-USB HID gadget */
+#define HIDG_VENDOR_NUM		0x054C	/* Sony VID */
+#define HIDG_PRODUCT_NUM	0x0B8E	/* Charger Port PID */
 
 /*-------------------------------------------------------------------------*/
 
@@ -91,8 +96,8 @@ static const struct usb_descriptor_header *otg_desc[] = {
 
 /* string IDs are assigned dynamically */
 static struct usb_string strings_dev[] = {
-	[USB_GADGET_MANUFACTURER_IDX].s = "",
-	[USB_GADGET_PRODUCT_IDX].s = DRIVER_DESC,
+	[USB_GADGET_MANUFACTURER_IDX].s = DRIVER_DESC_MANUFACTURER,
+	[USB_GADGET_PRODUCT_IDX].s = DRIVER_DESC_PRODUCT,
 	[USB_GADGET_SERIAL_IDX].s = "",
 	{  } /* end of list */
 };
@@ -131,10 +136,10 @@ static int __init do_config(struct usb_configuration *c)
 }
 
 static struct usb_configuration config_driver = {
-	.label			= "HID Gadget",
+	.label			= DRIVER_DESC_PRODUCT,
 	.bConfigurationValue	= 1,
 	/* .iConfiguration = DYNAMIC */
-	.bmAttributes		= USB_CONFIG_ATT_SELFPOWER,
+	.bmAttributes		= USB_CONFIG_ATT_ONE,
 };
 
 /****************************** Gadget Bind ******************************/
@@ -144,6 +149,8 @@ static int __init hid_bind(struct usb_composite_dev *cdev)
 	struct usb_gadget *gadget = cdev->gadget;
 	struct list_head *tmp;
 	int status, funcs = 0;
+	
+	printk("[long]%s[%d] is called\n", __FUNCTION__, __LINE__);
 
 	list_for_each(tmp, &hidg_func_list)
 		funcs++;
@@ -171,8 +178,12 @@ static int __init hid_bind(struct usb_composite_dev *cdev)
 	if (status < 0)
 		return status;
 
+#if defined(CONFIG_USB_MTK_PORT0_CHARGE)
+	usb_gadget_connect(gadget);
+#endif
+
 	usb_composite_overwrite_options(cdev, &coverwrite);
-	dev_info(&gadget->dev, DRIVER_DESC ", version: " DRIVER_VERSION "\n");
+//	dev_info(&gadget->dev, DRIVER_DESC_PRODUCT ", version: " DRIVER_VERSION "\n");
 
 	return 0;
 }
@@ -218,12 +229,11 @@ static int hidg_plat_driver_remove(struct platform_device *pdev)
 
 /****************************** Some noise ******************************/
 
-
 static __refdata struct usb_composite_driver hidg_driver = {
 	.name		= "g_hid",
 	.dev		= &device_desc,
 	.strings	= dev_strings,
-	.max_speed	= USB_SPEED_HIGH,
+	.max_speed	= USB_SPEED_FULL,
 	.bind		= hid_bind,
 	.unbind		= __exit_p(hid_unbind),
 };
@@ -241,26 +251,81 @@ MODULE_DESCRIPTION(DRIVER_DESC);
 MODULE_AUTHOR("Fabien Chouteau, Peter Korsgaard");
 MODULE_LICENSE("GPL");
 
+#if defined(CONFIG_USB_MTK_PORT0_CHARGE)
+/* hid descriptor for a keyboard */
+static struct hidg_func_descriptor my_hid_data = {
+	.subclass		= 0, /* No subclass */
+	.protocol		= 0, /* No subclass */
+	.report_length		= 8,
+	.report_desc_length	= 32,
+	.report_desc		= {
+		0x06,0x52,0xFF,0x09,0x01,0xA1,0x01,0x09,
+		0x01,0x15,0x80,0x25,0x7F,0x95,0x40,0x75,
+		0x08,0x81,0x02,0x09,0x01,0x15,0x80,0x25,
+		0x7F,0x95,0x40,0x75,0x08,0x91,0x02,0xC0
+	}
+};
+
+static struct platform_device my_hid = {
+	.name			= "hidg",
+	.id			= 0,
+	.num_resources		= 0,
+	.resource		= 0,
+	.dev.platform_data	= &my_hid_data,
+};
+
+
+#endif
+
 static int __init hidg_init(void)
 {
 	int status;
+	
+	printk("[long]%s[%d] is called\n", __FUNCTION__, __LINE__);
+
+#if defined(CONFIG_USB_MTK_PORT0_CHARGE)
+	printk(KERN_ERR "hidg register\n");
+	status = platform_device_register(&my_hid);
+	if (status != 0){
+		printk("hidg register fail %d @Line %d\n", status, __LINE__);
+		return status;
+	}
+#endif
 
 	status = platform_driver_probe(&hidg_plat_driver,
 				hidg_plat_driver_probe);
-	if (status < 0)
+	if (status < 0){
+#if defined(CONFIG_USB_MTK_PORT0_CHARGE)
+		platform_device_unregister(&my_hid);
+#endif
+		printk("%s driver probe fail %d @Line %d\n", __FUNCTION__, status, __LINE__);
 		return status;
+	}
 
 	status = usb_composite_probe(&hidg_driver);
-	if (status < 0)
+	if (status < 0){
 		platform_driver_unregister(&hidg_plat_driver);
+#if defined(CONFIG_USB_MTK_PORT0_CHARGE)
+		platform_device_unregister(&my_hid);
+#endif		
+		printk("%s composite probe fail %d @Line %d\n", __FUNCTION__, status, __LINE__);
+		return status;
+	}
 
 	return status;
 }
+#if defined(CONFIG_USB_MTK_PORT0_CHARGE)
+late_initcall(hidg_init);
+#else
 module_init(hidg_init);
+#endif
 
 static void __exit hidg_cleanup(void)
 {
 	platform_driver_unregister(&hidg_plat_driver);
+#if defined(CONFIG_USB_MTK_PORT0_CHARGE)
+	platform_device_unregister(&my_hid);
+#endif
 	usb_composite_unregister(&hidg_driver);
 }
 module_exit(hidg_cleanup);

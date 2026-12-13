@@ -14,6 +14,7 @@ snd-soc-ak4535-objs := ak4535.o
 snd-soc-ak4641-objs := ak4641.o
 snd-soc-ak4642-objs := ak4642.o
 snd-soc-ak4671-objs := ak4671.o
+snd-soc-ak4951-objs := ak4951.o
 snd-soc-ak5386-objs := ak5386.o
 snd-soc-arizona-objs := arizona.o
 snd-soc-cq93vc-objs := cq93vc.o
@@ -118,10 +119,52 @@ snd-soc-wm9705-objs := wm9705.o
 snd-soc-wm9712-objs := wm9712.o
 snd-soc-wm9713-objs := wm9713.o
 snd-soc-wm-hubs-objs := wm_hubs.o
+snd-soc-cxd3774gf-objs := \
+        cxd3774gf/cxd3774gf.o \
+        cxd3774gf/cxd3774gf_regmon.o \
+        cxd3774gf/cxd3774gf_interrupt.o \
+        cxd3774gf/cxd3774gf_timer.o \
+        cxd3774gf/cxd3774gf_control.o \
+        cxd3774gf/cxd3774gf_dnc.o \
+        cxd3774gf/cxd3774gf_volume.o \
+        cxd3774gf/cxd3774gf_switch.o \
+        cxd3774gf/cxd3774gf_table.o \
+        cxd3774gf/cxd3774gf_register.o \
+        cxd3774gf/cxd3774gf_platform.o
+snd-soc-cxd3774gf-dnc-objs := cxd3774gf/cxd3774gf_dnc_core.o
+snd-soc-cxd3776er-objs := \
+        cxd3776er/cxd3776er.o \
+        cxd3776er/cxd3776er_regmon.o \
+        cxd3776er/cxd3776er_interrupt.o \
+        cxd3776er/cxd3776er_control.o \
+        cxd3776er/cxd3776er_dmfb.o \
+        cxd3776er/cxd3776er_tpm.o \
+        cxd3776er/cxd3776er_volume.o \
+        cxd3776er/cxd3776er_table.o \
+        cxd3776er/cxd3776er_register.o \
+        cxd3776er/cxd3776er_platform.o
+snd-soc-cxd3776er-dmfb-objs := cxd3776er/cxd3776er_dmfb_core.o
+snd-soc-cxd3776er-tpm-objs := cxd3776er/cxd3776er_tpm_core.o
+snd-soc-cxd3778gf-objs := \
+        cxd3778gf/cxd3778gf.o \
+        cxd3778gf/cxd3778gf_regmon.o \
+        cxd3778gf/cxd3778gf_interrupt.o \
+        cxd3778gf/cxd3778gf_timer.o \
+        cxd3778gf/cxd3778gf_control.o \
+        cxd3778gf/cxd3778gf_dnc.o \
+        cxd3778gf/cxd3778gf_volume.o \
+        cxd3778gf/cxd3778gf_switch.o \
+        cxd3778gf/cxd3778gf_table.o \
+        cxd3778gf/cxd3778gf_register.o \
+	cxd3778gf/cxd3778gf_platform.o \
+	cxd3778gf/cxd3778gf_ext.o
 
 # Amp
 snd-soc-max9877-objs := max9877.o
 snd-soc-tpa6130a2-objs := tpa6130a2.o
+snd-soc-max97236-objs := max97236.o
+snd-soc-digiamp-objs := digiamp/digiamp.o
+snd-soc-cxd90020-objs := cxd90020/cxd90020.o
 
 obj-$(CONFIG_SND_SOC_88PM860X)	+= snd-soc-88pm860x.o
 obj-$(CONFIG_SND_SOC_AB8500_CODEC)	+= snd-soc-ab8500-codec.o
@@ -139,6 +182,7 @@ obj-$(CONFIG_SND_SOC_AK4535)	+= snd-soc-ak4535.o
 obj-$(CONFIG_SND_SOC_AK4641)	+= snd-soc-ak4641.o
 obj-$(CONFIG_SND_SOC_AK4642)	+= snd-soc-ak4642.o
 obj-$(CONFIG_SND_SOC_AK4671)	+= snd-soc-ak4671.o
+obj-$(CONFIG_SND_SOC_AK4951)	+= snd-soc-ak4951.o
 obj-$(CONFIG_SND_SOC_AK5386)	+= snd-soc-ak5386.o
 obj-$(CONFIG_SND_SOC_ALC5623)    += snd-soc-alc5623.o
 obj-$(CONFIG_SND_SOC_ALC5632)	+= snd-soc-alc5632.o
@@ -242,7 +286,15 @@ obj-$(CONFIG_SND_SOC_WM9712)	+= snd-soc-wm9712.o
 obj-$(CONFIG_SND_SOC_WM9713)	+= snd-soc-wm9713.o
 obj-$(CONFIG_SND_SOC_WM_ADSP)	+= snd-soc-wm-adsp.o
 obj-$(CONFIG_SND_SOC_WM_HUBS)	+= snd-soc-wm-hubs.o
-
+obj-$(CONFIG_SND_SOC_CXD3774GF) += snd-soc-cxd3774gf.o
+#obj-$(CONFIG_SND_SOC_CXD3774GF_DNC) += snd-soc-cxd3774gf-dnc.o
+obj-$(CONFIG_SND_SOC_CXD3776ER) += snd-soc-cxd3776er.o
+#obj-$(CONFIG_SND_SOC_CXD3776ER_DMFB) += snd-soc-cxd3776er-dmfb.o
+#obj-$(CONFIG_SND_SOC_CXD3776ER_TPM) += snd-soc-cxd3776er-tpm.o
+obj-$(CONFIG_SND_SOC_CXD3778GF) += snd-soc-cxd3778gf.o
 # Amp
 obj-$(CONFIG_SND_SOC_MAX9877)	+= snd-soc-max9877.o
 obj-$(CONFIG_SND_SOC_TPA6130A2)	+= snd-soc-tpa6130a2.o
+obj-$(CONFIG_SND_SOC_MAX97236)	+= snd-soc-max97236.o
+obj-$(CONFIG_SND_SOC_DIGIAMP) += snd-soc-digiamp.o
+obj-$(CONFIG_SND_SOC_CXD90020) += snd-soc-cxd90020.o

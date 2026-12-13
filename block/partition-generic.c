@@ -1,12 +1,25 @@
 /*
+ * Copyright 2016 Sony Corporation
+ * File changed on 2016-01-20
+ */
+/*
  *  Code extracted from drivers/block/genhd.c
  *  Copyright (C) 1991-1998  Linus Torvalds
  *  Re-organised Feb 1998 Russell King
+ *
+ *  Copyright 2015 Sony Corporation.
+ *  Author: Sony Corporation.
  *
  *  We now have independent partition support from the
  *  block drivers, which allows all the partition code to
  *  be grouped in one location, and it to be mostly self
  *  contained.
+ */
+
+/*
+ * ChangeLog:
+ *   2015 changed by Sony Corporation
+ *     Implement ICX platform features.
  */
 
 #include <linux/init.h>
@@ -216,10 +229,21 @@ static void part_release(struct device *dev)
 	kfree(p);
 }
 
+static int part_uevent(struct device *dev, struct kobj_uevent_env *env)
+{
+	struct hd_struct *part = dev_to_part(dev);
+
+	add_uevent_var(env, "PARTN=%u", part->partno);
+	if (part->info && part->info->volname[0])
+		add_uevent_var(env, "PARTNAME=%s", part->info->volname);
+	return 0;
+}
+
 struct device_type part_type = {
 	.name		= "partition",
 	.groups		= part_attr_groups,
 	.release	= part_release,
+	.uevent		= part_uevent,
 };
 
 static void delete_partition_rcu_cb(struct rcu_head *head)
@@ -507,6 +531,15 @@ rescan:
 				 * creating invalid block devices
 				 */
 				size = get_capacity(disk) - from;
+#if defined(CONFIG_ARCH_MT8590_ICX)
+				/* last 1MB(2048sector) is reserved */
+				if(size > 2048) {
+					size -= 2048;
+					printk(KERN_WARNING
+							"%s: p%d size %llu(=%llu-%llu-2048)\n",
+							disk->disk_name, p, size, get_capacity(disk), from);
+				}
+#endif
 			}
 		}
 
@@ -525,6 +558,9 @@ rescan:
 			md_autodetect_dev(part_to_dev(part)->devt);
 #endif
 	}
+#if (defined(CONFIG_ARCH_MT8590_ICX))
+	disk_uevent_parse_parts_done(disk);
+#endif /* (defined(CONFIG_ARCH_MT8590_ICX)) */
 	free_partitions(state);
 	return 0;
 }
