@@ -167,6 +167,10 @@ struct scp_soc_data {
 	int num_subdomains;
 	const struct scp_ctrl_reg regs;
 	bool bus_prot_reg_update;
+	/* take over the boot state instead of powering every domain up */
+	bool keep_boot_state;
+	/* domains that must never be switched off (no consumer claims them) */
+	unsigned long always_on;
 };
 
 static int scpsys_domain_is_on(struct scp_domain *scpd)
@@ -514,7 +518,8 @@ static struct scp *init_scp(struct platform_device *pdev,
 }
 
 static void mtk_register_power_domains(struct platform_device *pdev,
-				struct scp *scp, int num)
+				struct scp *scp, int num,
+				bool keep_boot_state, unsigned long always_on)
 {
 	struct genpd_onecell_data *pd_data;
 	int i, ret;
@@ -530,7 +535,13 @@ static void mtk_register_power_domains(struct platform_device *pdev,
 		 * software.  The unused domains will be switched off during
 		 * late_init time.
 		 */
-		on = !WARN_ON(genpd->power_on(genpd) < 0);
+		if (keep_boot_state && scpsys_domain_is_on(scpd) <= 0)
+			on = false;
+		else
+			on = !WARN_ON(genpd->power_on(genpd) < 0);
+
+		if (on && (always_on & BIT(i)))
+			genpd->flags |= GENPD_FLAG_ALWAYS_ON;
 
 		pm_genpd_init(genpd, NULL, !on);
 	}
@@ -1029,6 +1040,24 @@ static const struct scp_soc_data mt2701_data = {
 	.bus_prot_reg_update = true,
 };
 
+/*
+ * MT8590: the MT2701 domains, but powering up the ones the boot loader
+ * left off (HIF at least) takes the USB device port (MUSB) off the bus:
+ * leave them as they are until a consumer asks. IFR_MSC feeds the USB
+ * controller among others and the vendor kernel never turns it off.
+ */
+static const struct scp_soc_data mt8590_data = {
+	.domains = scp_domain_data_mt2701,
+	.num_domains = ARRAY_SIZE(scp_domain_data_mt2701),
+	.regs = {
+		.pwr_sta_offs = SPM_PWR_STATUS,
+		.pwr_sta2nd_offs = SPM_PWR_STATUS_2ND
+	},
+	.bus_prot_reg_update = true,
+	.keep_boot_state = true,
+	.always_on = BIT(MT2701_POWER_DOMAIN_IFR_MSC),
+};
+
 static const struct scp_soc_data mt2712_data = {
 	.domains = scp_domain_data_mt2712,
 	.num_domains = ARRAY_SIZE(scp_domain_data_mt2712),
@@ -1094,6 +1123,9 @@ static const struct of_device_id of_scpsys_match_tbl[] = {
 		.compatible = "mediatek,mt2701-scpsys",
 		.data = &mt2701_data,
 	}, {
+		.compatible = "mediatek,mt8590-scpsys",
+		.data = &mt8590_data,
+	}, {
 		.compatible = "mediatek,mt2712-scpsys",
 		.data = &mt2712_data,
 	}, {
@@ -1128,7 +1160,8 @@ static int scpsys_probe(struct platform_device *pdev)
 	if (IS_ERR(scp))
 		return PTR_ERR(scp);
 
-	mtk_register_power_domains(pdev, scp, soc->num_domains);
+	mtk_register_power_domains(pdev, scp, soc->num_domains,
+				   soc->keep_boot_state, soc->always_on);
 
 	pd_data = &scp->pd_data;
 
