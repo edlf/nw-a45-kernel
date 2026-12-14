@@ -56,4 +56,12 @@ config MACH_MT8590
 	  The MT8590 is a dual-core sibling of the MT2701 and uses its
 	  drivers.
 
+config MTK_MTEE
+	tristate "MediaTek in-house TEE client"
+	depends on MACH_MT8590 && SUSPEND
+	help
+	  Talk to the MT8590's in-house trusted execution environment, so
+	  that CPU0 can be powered down in suspend (the pm_mt8590 cpu_pdn
+	  parameter). Loading it initialises the TEE.
+
 endif
