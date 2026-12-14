@@ -1,0 +1,473 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Suspend to RAM on the MediaTek MT8590 (as in the Sony NW-A45).
+ *
+ * The SPM (system power manager) runs a small firmware (PCM code) that
+ * gates the 26 MHz clock and puts DRAM into self-refresh while the CPU
+ * waits in WFI, and brings them back on a wakeup event. The sequence and
+ * the firmware are those of the vendor kernel (mt_spm_sleep.c,
+ * spm_go_to_sleep() with the CPU kept powered); only CPU0 may be online.
+ */
+#include <linux/delay.h>
+#include <linux/interrupt.h>
+#include <linux/io.h>
+#include <linux/moduleparam.h>
+#include <linux/of.h>
+#include <linux/of_address.h>
+#include <linux/of_irq.h>
+#include <linux/suspend.h>
+#include <asm/barrier.h>
+
+#define SPM_POWERON_CONFIG_SET		0x000
+#define SPM_POWER_ON_VAL0		0x010
+#define SPM_POWER_ON_VAL1		0x014
+#define  R7_UART_CLK_OFF_REQ		BIT(0)
+#define SPM_CLK_SETTLE			0x100
+#define SPM_PCM_CON0			0x310
+#define  CON0_PCM_KICK			BIT(0)
+#define  CON0_IM_KICK			BIT(1)
+#define  CON0_IM_SLEEP_DVS		BIT(3)
+#define  CON0_PCM_SW_RESET		BIT(15)
+#define SPM_PCM_CON1			0x314
+#define  CON1_IM_SLAVE			BIT(0)
+#define  CON1_MIF_APBEN			BIT(3)
+#define  CON1_PCM_TIMER_EN		BIT(5)
+#define  CON1_IM_NONRP_EN		BIT(6)
+#define  CON1_PCM_WDT_EN		BIT(8)
+#define  CON1_PCM_WDT_WAKE_MODE		BIT(9)
+#define  CON1_SPM_SRAM_SLP_B		BIT(10)
+#define  CON1_SPM_SRAM_ISO_B		BIT(11)
+#define  SPM_KEY			(0xb16 << 16)
+#define SPM_PCM_IM_PTR			0x318
+#define SPM_PCM_IM_LEN			0x31c
+#define SPM_PCM_REG_DATA_INI		0x320
+#define SPM_PCM_EVENT_VECTOR(n)		((n) < 4 ? 0x340 + 4 * (n) : 0x3c0 + 4 * (n))
+#define SPM_PCM_MAS_PAUSE_MASK		0x354
+#define SPM_PCM_PWR_IO_EN		0x358
+#define  PCM_PWRIO_EN_R0		BIT(0)
+#define  PCM_PWRIO_EN_R7		BIT(7)
+#define  PCM_RF_SYNC_R0			BIT(16)
+#define  PCM_RF_SYNC_R7			BIT(23)
+#define SPM_PCM_TIMER_VAL		0x35c
+#define SPM_PCM_REG9_DATA		0x3a4
+#define SPM_PCM_REG13_DATA		0x3b4
+#define  R13_UART_CLK_OFF_ACK		BIT(20)
+#define SPM_PCM_EVENT_REG_STA		0x3c0
+#define SPM_PCM_SW_INT_CLEAR		0x3e4
+#define  PCM_SW_INT_ALL			GENMASK(3, 0)
+#define SPM_CLK_CON			0x400
+#define  CC_LOCK_INFRA_DCM		BIT(5)
+#define  CC_SRCLKENA_MASK		BIT(6)
+#define  CC_CXO32K_RM_EN_MD		BIT(9)
+#define  CC_DISABLE_DORM_PWR		BIT(14)
+#define  CC_DISABLE_INFRA_PWR		BIT(15)
+#define SPM_APMCU_PWRCTL		0x600
+#define SPM_AP_STANBY_CON		0x608
+#define SPM_PWR_STATUS			0x60c
+#define SPM_PWR_STATUS_S		0x610
+#define  PWR_STA_CPU123			GENMASK(11, 9)
+#define SPM_SLEEP_WAKEUP_EVENT_MASK	0x810
+#define SPM_SLEEP_CPU_WAKEUP_EVENT	0x814
+#define SPM_SLEEP_ISR_MASK		0x900
+#define SPM_SLEEP_ISR_STATUS		0x904
+#define  ISR_TWAM			BIT(2)
+#define  ISR_PCM_RETURN			BIT(3)
+#define  ISR_PCM_IRQ0			BIT(8)
+#define  ISRM_PCM_IRQ_AUX		GENMASK(11, 9)
+#define  ISRM_ALL_EXC_TWAM		(GENMASK(11, 8) | ISR_PCM_RETURN)
+#define SPM_SLEEP_ISR_RAW_STA		0x910
+#define SPM_PCM_SRC_REQ			0xb04
+#define SPM_CORE_WFI_SEL(n)		(0xf00 + 4 * (n))
+
+#define WAKE_SRC_KP			BIT(2)
+#define WAKE_SRC_EINT			BIT(5)
+#define WAKE_SRC_CONN_WDT		BIT(6)
+#define WAKE_SRC_CONN			BIT(10)
+#define WAKE_SRC_USB_CD			BIT(14)
+#define WAKE_SRC_THERM			BIT(21)
+#define WAKE_SRC_SYSPWREQ		BIT(24)
+#define WAKE_SRC_SUSPEND		(WAKE_SRC_KP | WAKE_SRC_EINT |		\
+					 WAKE_SRC_CONN_WDT | WAKE_SRC_CONN |	\
+					 WAKE_SRC_USB_CD | WAKE_SRC_THERM |	\
+					 WAKE_SRC_SYSPWREQ)
+
+#define SPM_SYSCLK_SETTLE		128	/* 32 kHz cycles: 3.9 ms */
+#define PCM_TIMER_MAX			(0xffffffff - 30 * 32768)
+
+#define EVENT_VEC(event, resume, imme, pc) \
+	((event) | (resume) << 5 | (imme) << 6 | (pc) << 16)
+
+/* the vendor's pcm_suspend (v34rc10), which the SPM fetches from DRAM */
+static const u32 pcm_suspend[] __aligned(4) = {
+	0x19c0001f, 0x001c4bd7, 0x1800001f, 0x17cf0f3f, 0x1b80001f, 0x20000000,
+	0x1800001f, 0x17cf0f16, 0x19c0001f, 0x001c4be7, 0xd8000306, 0x17c07c1f,
+	0x18c0001f, 0x10006234, 0xc0c01360, 0x1200041f, 0x18c0001f, 0x10006240,
+	0xe0e00f16, 0xe0e00f1e, 0xe0e00f0e, 0xe0e00f0f, 0xd0000320, 0x17c07c1f,
+	0xe0e0000d, 0x1b00001f, 0x7fffd7ff, 0xf0000000, 0x17c07c1f, 0x1b00001f,
+	0x3fffc7ff, 0x1b80001f, 0x20000004, 0xd80007ac, 0x17c07c1f, 0xd8000606,
+	0x17c07c1f, 0x18c0001f, 0x10006240, 0xe0e00f0f, 0xe0e00f1e, 0xe0e00f12,
+	0x18c0001f, 0x10006234, 0xc0c01540, 0x17c07c1f, 0xd0000660, 0x17c07c1f,
+	0x18c0001f, 0x10006240, 0xe0e0000f, 0x1b00001f, 0x3fffcfff, 0x19c0001f,
+	0x001c6bd7, 0x1800001f, 0x17cf0f3f, 0x1800001f, 0x17ff0f3f, 0x19c0001f,
+	0x001823d7, 0xf0000000, 0x17c07c1f, 0x18c0001f, 0x10006294, 0xc0c01600,
+	0x17c07c1f, 0x1800001f, 0x07cf0f1e, 0x1b80001f, 0x20000a50, 0x1800001f,
+	0x07ce0f1e, 0x1b80001f, 0x20000300, 0x1800001f, 0x078e0f1e, 0x1b80001f,
+	0x20000300, 0x1800001f, 0x038e0f1e, 0x1b80001f, 0x20000300, 0x1800001f,
+	0x038e0e1e, 0x1800001f, 0x038e0e12, 0x1b80001f, 0x200000ed, 0x18c0001f,
+	0x10006240, 0xe0e00f0d, 0x1b80001f, 0x2000000e, 0x19c0001f, 0x000c4ba7,
+	0x19c0001f, 0x000c4ba5, 0xe8208000, 0x10006354, 0xfffffa43, 0x19c0001f,
+	0x000d4ba5, 0x1b00001f, 0xbfffc7ff, 0xf0000000, 0x17c07c1f, 0x1b80001f,
+	0x20000fdf, 0x8880000d, 0x00000024, 0x1b00001f, 0xbfffc7ff, 0xd8001322,
+	0x17c07c1f, 0x1b00001f, 0x3fffc7ff, 0x1b80001f, 0x20000004, 0xd800132c,
+	0x17c07c1f, 0xe8208000, 0x10006354, 0xffffffff, 0x19c0001f, 0x001c4be5,
+	0x1880001f, 0x10006320, 0xc0c018c0, 0xe080000f, 0xd8001323, 0x17c07c1f,
+	0xe080001f, 0xc0c019e0, 0x17c07c1f, 0x18c0001f, 0x10006294, 0xe0f07ff0,
+	0xe0e00ff0, 0xe0e000f0, 0xe8208000, 0x10006294, 0x000f00f0, 0x1800001f,
+	0x038e0e16, 0x1800001f, 0x038e0f16, 0x1800001f, 0x07ce0f16, 0x1800001f,
+	0x17cf0f16, 0x1b00001f, 0x7fffd7ff, 0xf0000000, 0x17c07c1f, 0xe0e00f16,
+	0x1380201f, 0xe0e00f1e, 0x1380201f, 0xe0e00f0e, 0x1b80001f, 0x20000100,
+	0xe0e00f0f, 0xe0e00f0d, 0xe0e00e0d, 0xe0e00c0d, 0xe0e0080d, 0xe0e0000d,
+	0xf0000000, 0x17c07c1f, 0xe0e00f0d, 0xe0e00f0f, 0xe0e00f1e, 0xe0e00f12,
+	0xf0000000, 0x17c07c1f, 0xe8208000, 0x10006294, 0x000e00f0, 0xe8208000,
+	0x10006294, 0x000c00f0, 0xe8208000, 0x10006294, 0x000800f0, 0xe8208000,
+	0x10006294, 0x000000f0, 0xe0e008f0, 0xe0e00cf0, 0xe0e00ef0, 0xe0e00ff0,
+	0x1b80001f, 0x20000100, 0xe0f07ff0, 0xe0f07f00, 0xf0000000, 0x17c07c1f,
+	0xa1d08407, 0x1b80001f, 0x200000ed, 0x80eab401, 0x1a00001f, 0x10006814,
+	0xe2000003, 0xf0000000, 0x17c07c1f, 0x18c0001f, 0x80000000, 0x1a10001f,
+	0x10002058, 0x1a80001f, 0x10002058, 0xa2000c08, 0xe2800008, 0x1a10001f,
+	0x1000206c, 0x1a80001f, 0x1000206c, 0xa2000c08, 0xe2800008, 0x1a10001f,
+	0x10002080, 0x1a80001f, 0x10002080, 0xa2000c08, 0xe2800008, 0xf0000000,
+	0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f,
+	0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f,
+	0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f,
+	0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f,
+	0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x1840001f, 0x00000001,
+	0xa1d48407, 0x1990001f, 0x10006400, 0x1a40001f, 0x11008000, 0x1b00001f,
+	0x3fffc7ff, 0x1b80001f, 0xd00f0000, 0x8880000c, 0x3fffc7ff, 0xd8003fc2,
+	0x1140041f, 0xe8208000, 0x10006354, 0xfffffa43, 0xc0c03b80, 0x81471801,
+	0xd80025c5, 0x17c07c1f, 0x89c00007, 0xffffefff, 0x18c0001f, 0x10006200,
+	0xc0c03cc0, 0x12807c1f, 0xe8208000, 0x1000625c, 0x00000001, 0x1b80001f,
+	0x20000080, 0xc0c03cc0, 0x1280041f, 0x18c0001f, 0x10006208, 0xc0c03cc0,
+	0x12807c1f, 0xe8208000, 0x10006244, 0x00000001, 0x1b80001f, 0x20000080,
+	0xc0c03cc0, 0x1280041f, 0xc0c03c20, 0x81879801, 0x1b00001f, 0xffffdfff,
+	0x1b80001f, 0x90010000, 0x8880000c, 0x3fffc7ff, 0xd8003a62, 0x17c07c1f,
+	0x8880000c, 0x40000800, 0xd8002602, 0x17c07c1f, 0x19c0001f, 0x00044b25,
+	0x1880001f, 0x10006320, 0xe8208000, 0x10006354, 0xffffffff, 0xc0c018c0,
+	0xe080000f, 0xd8002603, 0x17c07c1f, 0xe8208000, 0x10006310, 0x0b1600f8,
+	0xe080001f, 0x19c0001f, 0x001c4be7, 0x1b80001f, 0x20000030, 0xc0c019e0,
+	0x17c07c1f, 0xd8002b26, 0x17c07c1f, 0x18c0001f, 0x10006240, 0xc0c01540,
+	0x17c07c1f, 0xd0002b80, 0x17c07c1f, 0x18c0001f, 0x10006240, 0xe0e0000f,
+	0x18c0001f, 0x10006294, 0xe0f07ff0, 0xe0e00ff0, 0xe0e000f0, 0xe8208000,
+	0x10006294, 0x000f00f0, 0x1800001f, 0x00000036, 0x1800001f, 0x00000f36,
+	0x1800001f, 0x07c00f36, 0x1800001f, 0x17cf0f36, 0xd8002e46, 0x17c07c1f,
+	0x18c0001f, 0x10006234, 0xc0c01540, 0x17c07c1f, 0x19c0001f, 0x001c6bd7,
+	0x1800001f, 0x17cf0f3f, 0x1800001f, 0x17ff0f3f, 0x19c0001f, 0x001823d7,
+	0x1b00001f, 0x3fffcfff, 0x1b80001f, 0x90100000, 0x80c00400, 0xd80030a3,
+	0x80980400, 0xd8003402, 0x17c07c1f, 0xd8203882, 0x17c07c1f, 0x19c0001f,
+	0x001c4bd7, 0x1800001f, 0x17cf0f3f, 0x1b80001f, 0x20000000, 0x1800001f,
+	0x17cf0f16, 0x19c0001f, 0x001c4be7, 0xd80032a6, 0x17c07c1f, 0x18c0001f,
+	0x10006234, 0xc0c01360, 0x1200041f, 0xd80033e6, 0x17c07c1f, 0x18c0001f,
+	0x10006240, 0xe0e00f16, 0xe0e00f1e, 0xe0e00f0e, 0xe0e00f0f, 0xd0003400,
+	0x17c07c1f, 0xe0e0000d, 0x18c0001f, 0x10006294, 0xc0c01600, 0x17c07c1f,
+	0x19c0001f, 0x001c4ba7, 0x1800001f, 0x07cf0f16, 0x1b80001f, 0x20000a50,
+	0x1800001f, 0x07c00f16, 0x1b80001f, 0x20000300, 0x1800001f, 0x04000f16,
+	0x1b80001f, 0x20000300, 0x1800001f, 0x00000f16, 0x1b80001f, 0x20000300,
+	0x1800001f, 0x00000016, 0x10007c1f, 0x1b80001f, 0x2000049c, 0x1b80001f,
+	0x200000ed, 0x18c0001f, 0x10006240, 0xe0e00f0d, 0x1b80001f, 0x2000000e,
+	0xd0003a20, 0x17c07c1f, 0x1800001f, 0x03800e12, 0x1b80001f, 0x20000300,
+	0x1800001f, 0x00000e12, 0x1b80001f, 0x20000300, 0x1800001f, 0x00000012,
+	0x10007c1f, 0x1b80001f, 0x2000079e, 0x19c0001f, 0x00054b25, 0xe8208000,
+	0x10006354, 0xfffffa43, 0x19c0001f, 0x00014b25, 0x19c0001f, 0x00014a25,
+	0xd0003fc0, 0x17c07c1f, 0xa1d10407, 0x1b80001f, 0x20000020, 0xf0000000,
+	0x17c07c1f, 0xa1d40407, 0x1391841f, 0xa1d90407, 0xf0000000, 0x17c07c1f,
+	0xd8003d4a, 0x17c07c1f, 0xe2e0006d, 0xe2e0002d, 0xd8203dea, 0x17c07c1f,
+	0xe2e0002f, 0xe2e0003e, 0xe2e00032, 0xf0000000, 0x17c07c1f, 0xd0003fc0,
+	0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f,
+	0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f,
+	0x17c07c1f, 0x17c07c1f, 0xd8004345, 0x17c07c1f, 0x18c0001f, 0x10006208,
+	0x1212841f, 0xc0c04860, 0x12807c1f, 0xe8208000, 0x10006244, 0x00000000,
+	0x1b80001f, 0x20000080, 0xc0c04860, 0x1280041f, 0x18c0001f, 0x10006200,
+	0x1212841f, 0xc0c04860, 0x12807c1f, 0xe8208000, 0x1000625c, 0x00000000,
+	0x1b80001f, 0x20000080, 0xc0c04860, 0x1280041f, 0x19c0001f, 0x00415820,
+	0x1ac0001f, 0x55aa55aa, 0x10007c1f, 0x80cab001, 0x808cb401, 0x80800c02,
+	0xd82044a2, 0x17c07c1f, 0xa1d78407, 0x1240301f, 0xe8208000, 0x100063e0,
+	0x00000001, 0x1b00001f, 0x00202000, 0x1b80001f, 0x80001000, 0x8880000c,
+	0x00200000, 0xd80046c2, 0x17c07c1f, 0xe8208000, 0x100063e0, 0x00000002,
+	0x1b80001f, 0x00001000, 0x809c840d, 0xd8204522, 0x17c07c1f, 0xa1d78407,
+	0x1890001f, 0x10006014, 0x18c0001f, 0x10006014, 0xa0978402, 0xe0c00002,
+	0x1b80001f, 0x00001000, 0xf0000000, 0xd800496a, 0x17c07c1f, 0xe2e00036,
+	0x1380201f, 0xe2e0003e, 0x1380201f, 0xe2e0002e, 0x1380201f, 0xd8204a6a,
+	0x17c07c1f, 0xe2e0006e, 0xe2e0004e, 0xe2e0004c, 0x1b80001f, 0x20000020,
+	0xe2e0004d, 0xf0000000, 0x17c07c1f,
+};
+
+static const u32 pcm_suspend_vec[] = {
+	EVENT_VEC(11, 1, 0, 0),		/* 26M wake */
+	EVENT_VEC(12, 1, 0, 29),	/* 26M sleep */
+	EVENT_VEC(30, 1, 0, 63),	/* APSRC wake */
+	EVENT_VEC(31, 1, 0, 107),	/* APSRC sleep */
+};
+
+/* TOPRGU, to reset the board if a test sleep never comes back */
+#define TOPRGU_BASE		0x10007000
+#define WDT_MODE		0x00
+#define WDT_LENGTH		0x04
+#define WDT_RESTART		0x08
+#define WDT_GUARD_MODE		0x22000011	/* key, enable, reset */
+#define WDT_GUARD_LENGTH	0x0000f008	/* about 30 s */
+#define WDT_RESTART_KEY		0x1971
+
+static void __iomem *spm, *wdt;
+static DEFINE_SPINLOCK(spm_lock);
+
+/* for tests: wake by the SPM's own timer after this many seconds */
+static unsigned int wake_secs;
+module_param(wake_secs, uint, 0644);
+
+/* for tests: let the watchdog reset the board if a sleep hangs */
+static bool wdt_guard;
+module_param(wdt_guard, bool, 0644);
+
+static u32 spm_r(unsigned int reg)
+{
+	return readl(spm + reg);
+}
+
+static void spm_w(unsigned int reg, u32 val)
+{
+	writel(val, spm + reg);
+}
+
+static void spm_init(void)
+{
+	spm_w(SPM_POWERON_CONFIG_SET, SPM_KEY | BIT(0));
+	spm_w(SPM_POWER_ON_VAL0, 0);
+	spm_w(SPM_POWER_ON_VAL1, 0x00015820);
+	spm_w(SPM_PCM_PWR_IO_EN, 0);
+	spm_w(SPM_PCM_CON0, SPM_KEY | CON0_PCM_SW_RESET);
+	spm_w(SPM_PCM_CON0, SPM_KEY);
+	spm_w(SPM_PCM_CON0, SPM_KEY | CON0_IM_SLEEP_DVS);
+	spm_w(SPM_PCM_CON1, SPM_KEY | CON1_SPM_SRAM_ISO_B |
+	      CON1_SPM_SRAM_SLP_B | CON1_IM_NONRP_EN | CON1_MIF_APBEN);
+	spm_w(SPM_PCM_IM_PTR, 0);
+	spm_w(SPM_PCM_IM_LEN, 0);
+	spm_w(SPM_CLK_CON, CC_CXO32K_RM_EN_MD);
+	spm_w(SPM_PCM_SRC_REQ, BIT(1));
+	spm_w(SPM_SLEEP_WAKEUP_EVENT_MASK, 0xffffffff);
+	spm_w(SPM_SLEEP_ISR_MASK, ISRM_ALL_EXC_TWAM | ISR_TWAM);
+	spm_w(SPM_SLEEP_ISR_STATUS, ISR_PCM_RETURN | ISR_TWAM);
+	spm_w(SPM_PCM_SW_INT_CLEAR, PCM_SW_INT_ALL);
+}
+
+static irqreturn_t spm_irq(int irq, void *data)
+{
+	u32 isr;
+
+	spin_lock(&spm_lock);
+	isr = spm_r(SPM_SLEEP_ISR_STATUS);
+	spm_w(SPM_SLEEP_ISR_MASK, spm_r(SPM_SLEEP_ISR_MASK) | ISRM_ALL_EXC_TWAM);
+	spm_w(SPM_SLEEP_ISR_STATUS, isr);
+	spm_w(SPM_PCM_SW_INT_CLEAR, BIT(0));
+	spin_unlock(&spm_lock);
+
+	return IRQ_HANDLED;
+}
+
+static int spm_uart_to_sleep(void)
+{
+	u32 val1 = spm_r(SPM_POWER_ON_VAL1);
+	int i;
+
+	spm_w(SPM_POWER_ON_VAL1, val1 | R7_UART_CLK_OFF_REQ);
+	for (i = 0; i < 10; i++) {
+		if (spm_r(SPM_PCM_REG13_DATA) & R13_UART_CLK_OFF_ACK)
+			return 0;
+		udelay(10);
+	}
+	spm_w(SPM_POWER_ON_VAL1, val1);
+
+	return -EBUSY;
+}
+
+static u32 wdt_mode, wdt_length;
+
+/*
+ * The watchdog counts on the 32 kHz clock through the sleep, and the
+ * kernel, which feeds it when it runs from boot (mtk-wdt leaves it on in
+ * suspend unless userspace opened it), cannot: stop it for the sleep, as
+ * the vendor kernel does, or arm it as a guard for tests.
+ */
+static void wdt_sleep(void)
+{
+	if (!wdt)
+		return;
+	wdt_mode = readl(wdt + WDT_MODE);
+	wdt_length = readl(wdt + WDT_LENGTH);
+	writel(WDT_RESTART_KEY, wdt + WDT_RESTART);
+	if (wdt_guard) {
+		writel(WDT_GUARD_LENGTH, wdt + WDT_LENGTH);
+		writel(WDT_RESTART_KEY, wdt + WDT_RESTART);
+		writel(WDT_GUARD_MODE, wdt + WDT_MODE);
+	} else {
+		writel(0x22000000 | (wdt_mode & 0xfffffe), wdt + WDT_MODE);
+	}
+}
+
+static void wdt_wake(void)
+{
+	if (!wdt)
+		return;
+	writel((wdt_length & ~0x1f) | 0x08, wdt + WDT_LENGTH);	/* key */
+	writel(WDT_RESTART_KEY, wdt + WDT_RESTART);
+	writel(0x22000000 | (wdt_mode & 0xffffff), wdt + WDT_MODE);
+	writel(WDT_RESTART_KEY, wdt + WDT_RESTART);
+}
+
+static int mt8590_pm_enter(suspend_state_t state)
+{
+	u32 con0, con1, clk, r12, raw, cpu_wake, event, debug;
+	unsigned long flags;
+	bool uart_ack;
+	int i, ret = 0;
+
+	/* the SPM sleeps only with CPU1 switched off (CPU hotplug) */
+	if ((spm_r(SPM_PWR_STATUS) | spm_r(SPM_PWR_STATUS_S)) & PWR_STA_CPU123) {
+		pr_err("mt8590-pm: CPU1 still powered\n");
+		return -EBUSY;
+	}
+
+	spin_lock_irqsave(&spm_lock, flags);
+	spm_w(SPM_CLK_SETTLE, SPM_SYSCLK_SETTLE);
+
+	/* reset the PCM and let it fetch the suspend firmware */
+	spm_w(SPM_PCM_CON0, SPM_KEY | CON0_PCM_SW_RESET);
+	spm_w(SPM_PCM_CON0, SPM_KEY);
+	spm_w(SPM_PCM_CON0, SPM_KEY | CON0_IM_SLEEP_DVS);
+	con1 = spm_r(SPM_PCM_CON1) & (CON1_PCM_WDT_WAKE_MODE | CON1_PCM_WDT_EN);
+	spm_w(SPM_PCM_CON1, con1 | SPM_KEY | CON1_SPM_SRAM_ISO_B |
+	      CON1_SPM_SRAM_SLP_B | CON1_IM_NONRP_EN | CON1_MIF_APBEN);
+	spm_w(SPM_PCM_IM_PTR, __pa_symbol(pcm_suspend));
+	spm_w(SPM_PCM_IM_LEN, ARRAY_SIZE(pcm_suspend) - 1);
+	con0 = spm_r(SPM_PCM_CON0) & ~(CON0_IM_KICK | CON0_PCM_KICK);
+	spm_w(SPM_PCM_CON0, con0 | SPM_KEY | CON0_IM_KICK);
+	spm_w(SPM_PCM_CON0, con0 | SPM_KEY);
+
+	/*
+	 * The UART does not acknowledge the clock-off request under the
+	 * mainline 8250 driver; nothing uses it during the sleep (the
+	 * player has no serial port), so sleep without it.
+	 */
+	uart_ack = !spm_uart_to_sleep();
+
+	/* r0 and r7 start as POWER_ON_VAL0/1 */
+	spm_w(SPM_PCM_REG_DATA_INI, spm_r(SPM_POWER_ON_VAL0));
+	spm_w(SPM_PCM_PWR_IO_EN, PCM_RF_SYNC_R0);
+	spm_w(SPM_PCM_PWR_IO_EN, 0);
+	spm_w(SPM_PCM_REG_DATA_INI, spm_r(SPM_POWER_ON_VAL1));
+	spm_w(SPM_PCM_PWR_IO_EN, PCM_RF_SYNC_R7);
+	spm_w(SPM_PCM_PWR_IO_EN, 0);
+	spm_w(SPM_PCM_REG_DATA_INI, 0);
+
+	for (i = 0; i < ARRAY_SIZE(pcm_suspend_vec); i++)
+		spm_w(SPM_PCM_EVENT_VECTOR(i), pcm_suspend_vec[i]);
+	for (; i < 8; i++)
+		spm_w(SPM_PCM_EVENT_VECTOR(i), 0);
+
+	spm_w(SPM_APMCU_PWRCTL, 0);
+	spm_w(SPM_AP_STANBY_CON, 0x2 << 19 | BIT(4));	/* CONN, reduce AND */
+	for (i = 0; i < 4; i++)
+		spm_w(SPM_CORE_WFI_SEL(i), 1);
+
+	/* wakeup events, and the SPM timer for tests */
+	if (wake_secs) {
+		spm_w(SPM_PCM_TIMER_VAL, wake_secs * 32768);
+		spm_w(SPM_PCM_CON1, spm_r(SPM_PCM_CON1) | SPM_KEY |
+		      CON1_PCM_TIMER_EN);
+	} else {
+		spm_w(SPM_PCM_TIMER_VAL, PCM_TIMER_MAX);
+		spm_w(SPM_PCM_CON1, (spm_r(SPM_PCM_CON1) | SPM_KEY) &
+		      ~CON1_PCM_TIMER_EN);
+	}
+	spm_w(SPM_SLEEP_WAKEUP_EVENT_MASK, ~WAKE_SRC_SUSPEND);
+	spm_w(SPM_SLEEP_ISR_MASK,
+	      (spm_r(SPM_SLEEP_ISR_MASK) & ISR_TWAM) | ISRM_PCM_IRQ_AUX);
+
+	/* keep the CPU and INFRA/DDRPHY powered; lock the INFRA DCM */
+	clk = spm_r(SPM_CLK_CON) & ~(CC_DISABLE_DORM_PWR | CC_DISABLE_INFRA_PWR);
+	spm_w(SPM_CLK_CON, clk | CC_DISABLE_DORM_PWR | CC_DISABLE_INFRA_PWR |
+	      CC_LOCK_INFRA_DCM);
+	spm_w(SPM_PCM_MAS_PAUSE_MASK, 0xffffffff);
+	spm_w(SPM_PCM_PWR_IO_EN, PCM_PWRIO_EN_R0 | PCM_PWRIO_EN_R7);
+	spm_w(SPM_CLK_CON, spm_r(SPM_CLK_CON) | CC_SRCLKENA_MASK);
+
+	/* run the firmware, and wait in WFI for it to wake us */
+	con0 = spm_r(SPM_PCM_CON0) & ~(CON0_IM_KICK | CON0_PCM_KICK);
+	spm_w(SPM_PCM_CON0, con0 | SPM_KEY | CON0_PCM_KICK);
+	spm_w(SPM_PCM_CON0, con0 | SPM_KEY);
+
+	wdt_sleep();
+	dsb();
+	wfi();
+	wdt_wake();
+
+	debug = spm_r(SPM_PCM_REG_DATA_INI);
+	r12 = spm_r(SPM_PCM_REG9_DATA);
+	raw = spm_r(SPM_SLEEP_ISR_RAW_STA);
+	cpu_wake = spm_r(SPM_SLEEP_CPU_WAKEUP_EVENT);
+	event = spm_r(SPM_PCM_EVENT_REG_STA);
+
+	/* clean up as the vendor's spm_clean_after_wakeup() */
+	spm_w(SPM_POWER_ON_VAL1, spm_r(SPM_POWER_ON_VAL1) & ~R7_UART_CLK_OFF_REQ);
+	spm_w(SPM_CLK_CON, spm_r(SPM_CLK_CON) & ~CC_SRCLKENA_MASK);
+	spm_w(SPM_PCM_PWR_IO_EN, 0);
+	spm_w(SPM_CLK_CON, spm_r(SPM_CLK_CON) & ~CC_LOCK_INFRA_DCM);
+	spm_w(SPM_PCM_CON1, SPM_KEY | (spm_r(SPM_PCM_CON1) & ~CON1_PCM_TIMER_EN));
+	spm_w(SPM_SLEEP_CPU_WAKEUP_EVENT, 0);
+	spm_w(SPM_SLEEP_WAKEUP_EVENT_MASK, ~WAKE_SRC_THERM);
+	spm_w(SPM_SLEEP_ISR_MASK, spm_r(SPM_SLEEP_ISR_MASK) | ISRM_ALL_EXC_TWAM);
+	spm_w(SPM_SLEEP_ISR_STATUS, ISR_PCM_RETURN);
+	spm_w(SPM_PCM_SW_INT_CLEAR, BIT(0));
+	spin_unlock_irqrestore(&spm_lock, flags);
+
+	if (!ret)
+		pr_info("mt8590-pm: woke: events 0x%x%s, cpu %u, raw 0x%x, pcm 0x%x%s%s\n",
+			r12, r12 & BIT(0) ? " (timer)" : "", cpu_wake, raw,
+			event, debug ? ", PCM assert" : "",
+			uart_ack ? "" : ", no UART ack");
+
+	return ret;
+}
+
+static const struct platform_suspend_ops mt8590_pm_ops = {
+	.valid = suspend_valid_only_mem,
+	.enter = mt8590_pm_enter,
+};
+
+static int __init mt8590_pm_init(void)
+{
+	struct device_node *np;
+	int irq, ret;
+
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mt8590-spm");
+	if (!np)
+		return 0;
+	spm = of_iomap(np, 0);
+	irq = irq_of_parse_and_map(np, 0);
+	of_node_put(np);
+	if (!spm || !irq) {
+		pr_err("mt8590-pm: no SPM registers or interrupt\n");
+		return -ENODEV;
+	}
+
+	wdt = ioremap(TOPRGU_BASE, 0x100);
+	spm_init();
+	ret = request_irq(irq, spm_irq, IRQF_NO_SUSPEND, "mt8590-spm", NULL);
+	if (ret)
+		return ret;
+
+	suspend_set_ops(&mt8590_pm_ops);
+	pr_info("mt8590-pm: suspend to RAM through the SPM\n");
+
+	return 0;
+}
+late_initcall(mt8590_pm_init);
