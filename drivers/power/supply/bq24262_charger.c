@@ -8,6 +8,10 @@
  * too hot or cold (NTC read through an ADC) or has charged for too long,
  * and reports the charger and the battery. Battery voltage comes from an
  * ADC, the charge limits and the capacity table from monitored-battery.
+ *
+ * A charge limit (charge_control_end_threshold, 50-100 %) lowers the charge
+ * voltage to the battery's resting voltage at that capacity: the chip then
+ * charges up to it, terminates and recharges on its own, with no cycling.
  */
 
 #include <linux/bitfield.h>
@@ -89,6 +93,7 @@ struct bq24262 {
 	u8 current_reg;
 	u8 vbat_reg;
 	u8 vindpm;
+	int end_threshold;	/* %, 100 = no limit */
 
 	/* state, under lock */
 	bool online;
@@ -289,6 +294,9 @@ static int bq24262_status(struct bq24262 *bq)
 	case BQ24262_STAT_CHARGING:
 		return POWER_SUPPLY_STATUS_CHARGING;
 	case BQ24262_STAT_DONE:
+		/* held at the charge limit, as laptops report it */
+		if (bq->end_threshold < 100)
+			return POWER_SUPPLY_STATUS_NOT_CHARGING;
 		return POWER_SUPPLY_STATUS_FULL;
 	default:
 		return POWER_SUPPLY_STATUS_NOT_CHARGING;
@@ -369,7 +377,8 @@ static int bq24262_capacity(struct bq24262 *bq)
 {
 	int cap;
 
-	if (bq->online && bq->stat == BQ24262_STAT_DONE)
+	if (bq->online && bq->stat == BQ24262_STAT_DONE &&
+	    bq->end_threshold >= 100)
 		return 100;
 
 	cap = power_supply_batinfo_ocv2cap(bq->info, bq->vbat_uv, 20);
@@ -390,6 +399,7 @@ static const enum power_supply_property bq24262_battery_props[] = {
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
 	POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
 };
 
 static int bq24262_battery_get(struct power_supply *psy,
@@ -426,7 +436,11 @@ static int bq24262_battery_get(struct power_supply *psy,
 		val->intval = bq->info->constant_charge_current_max_ua;
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
-		val->intval = bq->info->constant_charge_voltage_max_uv;
+		val->intval = 3500000 + 20000 *
+			      FIELD_GET(BQ24262_VBREG, bq->vbat_reg);
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		val->intval = bq->end_threshold;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
 		val->intval = bq->info->charge_term_current_ua;
@@ -437,6 +451,80 @@ static int bq24262_battery_get(struct power_supply *psy,
 	mutex_unlock(&bq->lock);
 
 	return ret;
+}
+
+/*
+ * The charge voltage for a capacity: the full charge voltage at 100 %,
+ * else the resting voltage from the capacity table, rounded down to the
+ * chip's 20 mV steps.
+ */
+static int bq24262_vreg_for(struct bq24262 *bq, int capacity)
+{
+	const struct power_supply_battery_ocv_table *t;
+	int vmax = bq->info->constant_charge_voltage_max_uv;
+	int i, len, uv = -EINVAL;
+
+	if (capacity >= 100)
+		return vmax;
+
+	t = power_supply_find_ocv2cap_table(bq->info, 20, &len);
+	if (!t || len < 2)
+		return -EINVAL;
+	/* the table runs from high voltage (and capacity) to low */
+	for (i = 1; i < len; i++) {
+		if (t[i].capacity <= capacity && t[i - 1].capacity > capacity) {
+			uv = t[i].ocv + (t[i - 1].ocv - t[i].ocv) *
+			     (capacity - t[i].capacity) /
+			     (t[i - 1].capacity - t[i].capacity);
+			break;
+		}
+	}
+	if (uv < 0)
+		return uv;
+
+	uv = clamp(uv, 3500000, vmax);
+	return 3500000 + (uv - 3500000) / 20000 * 20000;
+}
+
+static int bq24262_set_limit(struct bq24262 *bq, int capacity)
+{
+	int vreg;
+
+	if (capacity < 50 || capacity > 100)
+		return -EINVAL;
+	vreg = bq24262_vreg_for(bq, capacity);
+	if (vreg < 0)
+		return vreg;
+
+	mutex_lock(&bq->lock);
+	bq->end_threshold = capacity;
+	bq->vbat_reg = FIELD_PREP(BQ24262_VBREG, (vreg - 3500000) / 20000);
+	mutex_unlock(&bq->lock);
+	dev_info(bq->dev, "charge limit %d %% (%d mV)\n", capacity,
+		 vreg / 1000);
+
+	/* the update finds the chip's setting stale and programs it */
+	mod_delayed_work(system_wq, &bq->work, 0);
+
+	return 0;
+}
+
+static int bq24262_battery_set(struct power_supply *psy,
+			       enum power_supply_property psp,
+			       const union power_supply_propval *val)
+{
+	struct bq24262 *bq = power_supply_get_drvdata(psy);
+
+	if (psp != POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD)
+		return -EINVAL;
+
+	return bq24262_set_limit(bq, val->intval);
+}
+
+static int bq24262_battery_writeable(struct power_supply *psy,
+				     enum power_supply_property psp)
+{
+	return psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD;
 }
 
 static const struct power_supply_desc bq24262_charger_desc = {
@@ -453,6 +541,8 @@ static const struct power_supply_desc bq24262_battery_desc = {
 	.properties = bq24262_battery_props,
 	.num_properties = ARRAY_SIZE(bq24262_battery_props),
 	.get_property = bq24262_battery_get,
+	.set_property = bq24262_battery_set,
+	.property_is_writeable = bq24262_battery_writeable,
 };
 
 /* Register values for the battery's limits, rounded down to safe steps */
@@ -472,6 +562,7 @@ static int bq24262_limits(struct bq24262 *bq)
 			  FIELD_PREP(BQ24262_ITERM,
 				     min((iterm - 50000) / 50000, 7));
 	bq->vbat_reg = FIELD_PREP(BQ24262_VBREG, (vreg - 3500000) / 20000);
+	bq->end_threshold = 100;
 
 	return 0;
 }
