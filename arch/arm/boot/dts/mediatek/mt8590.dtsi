@@ -315,6 +315,13 @@
 			};
 		};
 
+		rng: rng@1020f000 {
+			compatible = "mediatek,mt7623-rng";
+			reg = <0x1020f000 0x1000>;
+			clocks = <&infracfg CLK_INFRA_TRNG>;
+			clock-names = "rng";
+		};
+
 		apmixedsys: syscon@10209000 {
 			compatible = "mediatek,mt2701-apmixedsys", "syscon";
 			reg = <0x10209000 0x1000>;
