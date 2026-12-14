@@ -175,6 +175,10 @@ static int si470x_fops_open(struct file *file)
 		return retval;
 
 	if (v4l2_fh_is_singular_file(file)) {
+		/* starting tunes the last channel: poll for its completion */
+		if (radio->client->irq <= 0)
+			schedule_delayed_work(&radio->poll_work, 0);
+
 		/* start radio */
 		retval = si470x_start(radio);
 		if (retval < 0)
@@ -186,13 +190,14 @@ static int si470x_fops_open(struct file *file)
 		radio->registers[SYSCONFIG1] &= ~SYSCONFIG1_GPIO2;
 		radio->registers[SYSCONFIG1] |= 0x1 << 2;
 		retval = si470x_set_register(radio, SYSCONFIG1);
-		if (!retval && radio->client->irq <= 0)
-			schedule_delayed_work(&radio->poll_work, 0);
 	}
 
 done:
-	if (retval)
+	if (retval) {
+		if (v4l2_fh_is_singular_file(file) && radio->client->irq <= 0)
+			cancel_delayed_work_sync(&radio->poll_work);
 		v4l2_fh_release(file);
+	}
 	return retval;
 }
 
