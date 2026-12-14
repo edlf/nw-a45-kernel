@@ -549,7 +549,7 @@
 			mt6323_vproc_reg: buck_vproc {
 				regulator-name = "vproc";
 				regulator-min-microvolt = <1150000>;
-				regulator-max-microvolt = <1200000>;
+				regulator-max-microvolt = <1300000>;
 				regulator-ramp-delay = <12500>;
 				regulator-always-on;
 				regulator-boot-on;
@@ -639,8 +639,13 @@
 	 * Run MSDC30_3 from MSDCPLL / 2 (200 MHz), as Sony did: from the
 	 * 104 MHz it was left on, DDR52 only gets a 26 MHz bus
 	 */
+	/*
+	 * 182 MHz source, so DDR52 runs at 45.5 MHz: with the CPU at 1300 MHz
+	 * the command line fails CRC at 50 MHz and above. Sony avoids this by
+	 * running HS200 with tuning, which corrupts data with mtk-sd here.
+	 */
 	assigned-clocks = <&topckgen CLK_TOP_MSDC30_3_SEL>;
-	assigned-clock-parents = <&topckgen CLK_TOP_MSDCPLL_D2>;
+	assigned-clock-parents = <&topckgen CLK_TOP_SYSPLL2_D2>;
 	max-frequency = <52000000>;
 	vmmc-supply = <&emmc_vcc>;
 	cap-mmc-highspeed;
