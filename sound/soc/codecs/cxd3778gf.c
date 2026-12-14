@@ -14,6 +14,15 @@
  *
  *	char magic[4] = "CXDV"; le32 version = 1, count (1..16), reserved = 0;
  *	then count times { char name[32] (NUL-terminated); u8 table[121][13] }
+ *
+ * The codec has a digital EQ in its playback path:
+ * five biquads on both channels, run at four times the rate family's base
+ * (176.4 kHz for 44.1/88.2/176.4 kHz streams, 192 kHz for 48/96/192 kHz),
+ * whatever the stream's own rate. "DAC EQ Coefficients" sets them as 50
+ * 64-bit integers: for the 44.1 kHz family then the 48 kHz family, five
+ * biquads of { b0, b1, b2, a1, a2 }, normalised (a0 = 1), in Q3.37 (1.0 is
+ * 1 << 37), for y = b0 x + b1 x1 + b2 x2 - a1 y1 - a2 y2. Unstable
+ * sections are refused. The EQ does not limit: a boost can clip.
  */
 
 #include <linux/delay.h>
@@ -120,6 +129,16 @@ enum {
 #define VOL_NAME_LEN		32
 #define VOL_HDR_SIZE		16
 
+/* the codec EQ: per rate family, five biquads of five coefficients */
+#define EQ_FAMILIES		2
+#define EQ_BIQUADS		5
+#define EQ_COEFS		5
+#define EQ_VALUES		(EQ_FAMILIES * EQ_BIQUADS * EQ_COEFS)
+#define EQ_ONE			(1LL << 37)	/* Q3.37 */
+#define EQ_MAX			((1LL << 39) - 1)
+#define EQ_RAM_SIZE		320	/* 64 words of 40 bits */
+#define EQ_FAMILY_WORDS		32
+
 struct cxd3778gf {
 	struct device *dev;
 	struct regmap *regmap;
@@ -144,6 +163,7 @@ struct cxd3778gf {
 	bool streaming;	/* a playback stream is prepared */
 	bool tuner_on;	/* the FM tuner's input (AIN2) plays */
 	bool osc48;	/* the 48 kHz family oscillator runs */
+	s64 eq[EQ_VALUES];	/* as the control holds them */
 };
 
 static const struct regmap_config cxd3778gf_regmap = {
@@ -250,19 +270,62 @@ static void cxd3778gf_init_chip(struct cxd3778gf *cxd)
 	cxd_m(cxd, CXD_MICBIAS, 0x00, 0x0f);
 }
 
-/*
- * The tone control RAM, flat: 64 five-byte coefficients, unity (0x20) at
- * the head of each of the ten filter sections and zero elsewhere.
- */
-static int cxd3778gf_load_flat_tone(struct cxd3778gf *cxd)
+static void cxd3778gf_eq_flat(s64 *eq)
 {
-	static const u8 unity[] = { 0, 5, 10, 15, 20, 32, 37, 42, 47, 52 };
-	u8 ram[320] = { };
-	unsigned int val;
-	int i, ret;
+	int i;
 
-	for (i = 0; i < ARRAY_SIZE(unity); i++)
-		ram[unity[i] * 5] = 0x20;
+	memset(eq, 0, EQ_VALUES * sizeof(*eq));
+	for (i = 0; i < EQ_VALUES; i += EQ_COEFS)
+		eq[i] = EQ_ONE;
+}
+
+/*
+ * A biquad is stable when its poles lie inside the unit circle:
+ * |a2| < 1 and |a1| < 1 + a2.
+ */
+static bool cxd3778gf_eq_valid(const s64 *eq)
+{
+	int i, j;
+
+	for (i = 0; i < EQ_VALUES; i += EQ_COEFS) {
+		s64 a1 = eq[i + 3], a2 = eq[i + 4];
+
+		for (j = 0; j < EQ_COEFS; j++)
+			if (eq[i + j] < -EQ_MAX - 1 || eq[i + j] > EQ_MAX)
+				return false;
+		if (a2 <= -EQ_ONE || a2 >= EQ_ONE)
+			return false;
+		if (abs(a1) >= EQ_ONE + a2)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * The tone control RAM: 64 words of 40 bits, big endian, Q3.37. Words 0-24
+ * serve the 44.1 kHz family and 32-56 the 48 kHz family, five words per
+ * biquad, feedback terms negated; the rest stay zero. Sony's sequence:
+ * EQ off, RAM writes in 8 bursts of 8 words, EQ on.
+ */
+static int cxd3778gf_load_tone(struct cxd3778gf *cxd)
+{
+	u8 ram[EQ_RAM_SIZE] = { };
+	unsigned int val;
+	int f, k, i, ret;
+
+	for (f = 0; f < EQ_FAMILIES; f++) {
+		for (k = 0; k < EQ_BIQUADS * EQ_COEFS; k++) {
+			s64 v = cxd->eq[f * EQ_BIQUADS * EQ_COEFS + k];
+			u8 *w = &ram[(f * EQ_FAMILY_WORDS + k) * 5];
+			u64 u;
+
+			if (k % EQ_COEFS >= 3)
+				v = -v;
+			u = (u64)v;
+			for (i = 4; i >= 0; i--, u >>= 8)
+				w[i] = u & 0xff;
+		}
+	}
 
 	cxd_m(cxd, CXD_CODEC_EN, 0x00, 0x02);
 	cxd_m(cxd, CXD_CLK_HALT, 0x00, 0x08);
@@ -705,6 +768,71 @@ static int cxd3778gf_tuner_put(struct snd_kcontrol *kcontrol,
 	return 1;
 }
 
+static int cxd3778gf_eq_info(struct snd_kcontrol *kcontrol,
+			     struct snd_ctl_elem_info *uinfo)
+{
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER64;
+	uinfo->count = EQ_VALUES;
+	uinfo->value.integer64.min = -EQ_MAX - 1;
+	uinfo->value.integer64.max = EQ_MAX;
+	return 0;
+}
+
+static int cxd3778gf_eq_get(struct snd_kcontrol *kcontrol,
+			    struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct cxd3778gf *cxd = snd_soc_component_get_drvdata(c);
+	int i;
+
+	mutex_lock(&cxd->lock);
+	for (i = 0; i < EQ_VALUES; i++)
+		ucontrol->value.integer64.value[i] = cxd->eq[i];
+	mutex_unlock(&cxd->lock);
+	return 0;
+}
+
+/*
+ * Reloading switches the EQ off for the write: silence the digital input
+ * meanwhile, so the jump between filters does not click.
+ */
+static int cxd3778gf_eq_put(struct snd_kcontrol *kcontrol,
+			    struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct cxd3778gf *cxd = snd_soc_component_get_drvdata(c);
+	s64 eq[EQ_VALUES], old[EQ_VALUES];
+	int i, ret;
+
+	for (i = 0; i < EQ_VALUES; i++)
+		eq[i] = ucontrol->value.integer64.value[i];
+	if (!cxd3778gf_eq_valid(eq))
+		return -EINVAL;
+
+	mutex_lock(&cxd->lock);
+	if (!memcmp(eq, cxd->eq, sizeof(eq))) {
+		mutex_unlock(&cxd->lock);
+		return 0;
+	}
+	memcpy(old, cxd->eq, sizeof(old));
+	memcpy(cxd->eq, eq, sizeof(eq));
+
+	if (cxd->hp_on) {
+		cxd_w(cxd, CXD_PLAYVOL, CXD_MUTE_CODE);
+		cxd_w(cxd, CXD_AINVOL, CXD_MUTE_CODE);
+		msleep(30);
+	}
+	ret = cxd3778gf_load_tone(cxd);
+	if (ret) {
+		memcpy(cxd->eq, old, sizeof(old));
+		cxd3778gf_load_tone(cxd);
+	}
+	if (cxd->hp_on && cxd->have_vol)
+		cxd3778gf_apply_volume(cxd);
+	mutex_unlock(&cxd->lock);
+	return ret ? ret : 1;
+}
+
 static const struct snd_kcontrol_new cxd3778gf_controls[] = {
 	{
 		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
@@ -726,6 +854,13 @@ static const struct snd_kcontrol_new cxd3778gf_controls[] = {
 		.info = snd_ctl_boolean_mono_info,
 		.get = cxd3778gf_tuner_get,
 		.put = cxd3778gf_tuner_put,
+	},
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "DAC EQ Coefficients",
+		.info = cxd3778gf_eq_info,
+		.get = cxd3778gf_eq_get,
+		.put = cxd3778gf_eq_put,
 	},
 };
 
@@ -822,6 +957,7 @@ static int cxd3778gf_i2c_probe(struct i2c_client *client)
 		return -ENOMEM;
 	cxd->dev = dev;
 	cxd->volume = VOL_DEFAULT;
+	cxd3778gf_eq_flat(cxd->eq);
 	mutex_init(&cxd->lock);
 	/* until a table loads, the mode control offers one (muted) item */
 	strscpy(cxd->mode_names[0], "Default", VOL_NAME_LEN);
@@ -896,7 +1032,7 @@ static int cxd3778gf_i2c_probe(struct i2c_client *client)
 	dev_info(dev, "revision 0x%02x\n", rev);
 
 	cxd3778gf_init_chip(cxd);
-	ret = cxd3778gf_load_flat_tone(cxd);
+	ret = cxd3778gf_load_tone(cxd);
 	if (ret)
 		return dev_err_probe(dev, ret, "tone RAM\n");
 
