@@ -45,6 +45,12 @@
 #define RTC_OFFSET_DOW         4
 #define RTC_OFFSET_MTH         5
 #define RTC_OFFSET_YEAR                6
+
+/*
+ * The year register holds years since 1968, as in MediaTek's and Sony's
+ * vendor kernels and bootloaders.
+ */
+#define RTC_MIN_YEAR_OFFSET            (1968 - 1900)
 #define RTC_OFFSET_COUNT       7
 
 #define RTC_AL_SEC             0x0018
