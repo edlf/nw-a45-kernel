@@ -56,6 +56,7 @@
 #define CXD_SD2_MODE		0x1e
 #define CXD_CLK_OUTPUT		0x22
 #define CXD_I2S_INT_EN		0x23
+#define CXD_CODEC_DATA_SEL	0x24
 #define CXD_PLAYVOL		0x25
 #define CXD_AINVOL		0x27
 #define CXD_SDIN1VOL		0x28
@@ -66,6 +67,10 @@
 #define CXD_CODEC_EN		0x30
 #define CXD_MIC1_REG0		0x39
 #define CXD_MIC1_REG1		0x3a
+#define CXD_MIC2L_VOL		0x3b
+#define CXD_MIC2R_VOL		0x3c
+#define CXD_MIC2_REG0		0x3d
+#define CXD_MIC2_REG1		0x3e
 #define CXD_PHV_L		0x49
 #define CXD_PHV_R		0x4b
 #define CXD_PHV_CTRL0		0x4c
@@ -74,6 +79,9 @@
 #define CXD_DITH_LEV1		0x54
 #define CXD_DITH_LEV2		0x55
 #define CXD_DITH		0x56
+#define CXD_PGA2_VOLL		0x5b
+#define CXD_PGA2_VOLR		0x5c
+#define CXD_AIN_PREAMP		0x60
 #define CXD_LINEOUT_VOL		0x62
 #define CXD_DAMP_REF		0x63
 #define CXD_DAMP_VOL_CTRL1	0x64
@@ -133,6 +141,8 @@ struct cxd3778gf {
 	bool lr_reverse;
 	int volume;
 	bool hp_on;
+	bool streaming;	/* a playback stream is prepared */
+	bool tuner_on;	/* the FM tuner's input (AIN2) plays */
 	bool osc48;	/* the 48 kHz family oscillator runs */
 };
 
@@ -286,13 +296,15 @@ static void cxd3778gf_apply_volume(struct cxd3778gf *cxd)
 	cxd_w(cxd, CXD_PHV_R, row[ROW_HPOUT]);
 	cxd_m(cxd, CXD_HPOUT2_CTRL3, row[ROW_HPOUT2_CTRL3], 0x03);
 	cxd_w(cxd, CXD_LINEOUT_VOL, row[ROW_LINEOUT]);
-	cxd_w(cxd, CXD_AINVOL, CXD_MUTE_CODE);
+	cxd_w(cxd, CXD_AINVOL,
+	      cxd->tuner_on ? row[ROW_LINEIN] : CXD_MUTE_CODE);
 }
 
 /* Sony's mute order: digital, then the amplifier, then the S-Master gain */
 static void cxd3778gf_mute(struct cxd3778gf *cxd)
 {
 	cxd_w(cxd, CXD_PLAYVOL, CXD_MUTE_CODE);
+	cxd_w(cxd, CXD_AINVOL, CXD_MUTE_CODE);
 	gpiod_set_value_cansleep(cxd->mute, 1);
 	msleep(30);
 	cxd_w(cxd, CXD_PHV_L, 0);
@@ -367,6 +379,34 @@ static void cxd3778gf_hp_off(struct cxd3778gf *cxd)
 	cxd_m(cxd, CXD_CPCTL1, 0x00, 0x80);
 	cxd_m(cxd, CXD_CLK_EN1, 0x00, 0x08);
 	cxd->hp_on = false;
+}
+
+/*
+ * Sony's switch_tuner(): the tuner's analog output on AIN2 (AINP2 x2,
+ * PGA +3 dB) through ADC2 into the codec, which mixes it into the
+ * output at the volume table's line-in level (AINVOL).
+ */
+static void cxd3778gf_tuner_path(struct cxd3778gf *cxd, bool on)
+{
+	if (on) {
+		cxd_m(cxd, CXD_CLK_EN0, 0x08, 0x08);
+		cxd_m(cxd, CXD_SD_ENABLE, 0xa0, 0xa0);
+		cxd_m(cxd, CXD_CLK_EN1, 0x6a, 0x6a);
+		cxd_m(cxd, CXD_AIN_PREAMP, 0x10, 0x1c);
+		cxd_m(cxd, CXD_CODEC_DATA_SEL, 0x00, 0x04);
+		cxd_w(cxd, CXD_MIC2L_VOL, 0x80);
+		cxd_w(cxd, CXD_MIC2R_VOL, 0x80);
+		cxd_w(cxd, CXD_PGA2_VOLL, 0x06);
+		cxd_w(cxd, CXD_PGA2_VOLR, 0x06);
+		cxd_m(cxd, CXD_MIC2_REG0, 0x00, 0x01);
+		cxd_m(cxd, CXD_MIC2_REG1, 0x01, 0x03);
+		cxd_m(cxd, CXD_CLK_EN0, 0x80, 0x80);
+		cxd_m(cxd, CXD_BLK_ON0, 0xca, 0xca);
+	} else {
+		cxd_m(cxd, CXD_SD_ENABLE, 0x00, 0xa0);
+		cxd_m(cxd, CXD_CLK_EN0, 0x00, 0x88);
+		cxd_m(cxd, CXD_BLK_ON0, 0x00, 0xc0);
+	}
 }
 
 /* Sony's change_external_osc(): move to the other crystal's family */
@@ -465,10 +505,14 @@ static int cxd3778gf_prepare(struct snd_pcm_substream *substream,
 	cxd_m(cxd, CXD_SD_ENABLE, 0x01, 0x01);
 
 	mutex_lock(&cxd->lock);
+	cxd->streaming = true;
 	if (!cxd->hp_on) {
 		cxd_w(cxd, CXD_SR_PLAY3, 0x7f);
 		cxd3778gf_hp_on(cxd);
 		cxd3778gf_unmute(cxd);
+	} else if (cxd->have_vol) {
+		/* on for the tuner: hw_params may have muted the stream */
+		cxd3778gf_apply_volume(cxd);
 	}
 	mutex_unlock(&cxd->lock);
 	return 0;
@@ -480,13 +524,15 @@ static void cxd3778gf_shutdown(struct snd_pcm_substream *substream,
 	struct cxd3778gf *cxd = snd_soc_component_get_drvdata(dai->component);
 
 	mutex_lock(&cxd->lock);
-	if (cxd->hp_on) {
+	cxd->streaming = false;
+	/* the tuner keeps the amplifier on */
+	if (cxd->hp_on && !cxd->tuner_on) {
 		cxd3778gf_mute(cxd);
 		cxd3778gf_hp_off(cxd);
+		cxd_w(cxd, CXD_SR_PLAY3, 0x01);
 	}
 	mutex_unlock(&cxd->lock);
 	cxd_m(cxd, CXD_CLK_OUTPUT, 0x00, 0x11);
-	cxd_w(cxd, CXD_SR_PLAY3, 0x01);
 }
 
 static int cxd3778gf_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
@@ -609,6 +655,56 @@ static int cxd3778gf_mode_put(struct snd_kcontrol *kcontrol,
 	return 1;
 }
 
+static int cxd3778gf_tuner_get(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct cxd3778gf *cxd = snd_soc_component_get_drvdata(c);
+
+	ucontrol->value.integer.value[0] = cxd->tuner_on;
+	return 0;
+}
+
+/*
+ * The FM tuner plays through the headphone output with no stream: turn
+ * the amplifier on for it, and off with it when nothing else plays.
+ */
+static int cxd3778gf_tuner_put(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct cxd3778gf *cxd = snd_soc_component_get_drvdata(c);
+	bool on = ucontrol->value.integer.value[0];
+
+	mutex_lock(&cxd->lock);
+	if (on == cxd->tuner_on) {
+		mutex_unlock(&cxd->lock);
+		return 0;
+	}
+	if (on) {
+		cxd3778gf_tuner_path(cxd, true);
+		cxd->tuner_on = true;
+		if (!cxd->hp_on) {
+			cxd_w(cxd, CXD_SR_PLAY3, 0x7f);
+			cxd3778gf_hp_on(cxd);
+			cxd3778gf_unmute(cxd);
+		} else if (cxd->have_vol) {
+			cxd3778gf_apply_volume(cxd);
+		}
+	} else {
+		cxd->tuner_on = false;
+		cxd_w(cxd, CXD_AINVOL, CXD_MUTE_CODE);
+		if (cxd->hp_on && !cxd->streaming) {
+			cxd3778gf_mute(cxd);
+			cxd3778gf_hp_off(cxd);
+			cxd_w(cxd, CXD_SR_PLAY3, 0x01);
+		}
+		cxd3778gf_tuner_path(cxd, false);
+	}
+	mutex_unlock(&cxd->lock);
+	return 1;
+}
+
 static const struct snd_kcontrol_new cxd3778gf_controls[] = {
 	{
 		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
@@ -623,6 +719,13 @@ static const struct snd_kcontrol_new cxd3778gf_controls[] = {
 		.info = cxd3778gf_mode_info,
 		.get = cxd3778gf_mode_get,
 		.put = cxd3778gf_mode_put,
+	},
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Tuner Playback Switch",
+		.info = snd_ctl_boolean_mono_info,
+		.get = cxd3778gf_tuner_get,
+		.put = cxd3778gf_tuner_put,
 	},
 };
 
