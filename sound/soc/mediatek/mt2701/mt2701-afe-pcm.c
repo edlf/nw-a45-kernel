@@ -23,8 +23,13 @@
 static const struct snd_pcm_hardware mt2701_afe_hardware = {
 	.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_INTERLEAVED
 		| SNDRV_PCM_INFO_RESUME | SNDRV_PCM_INFO_MMAP_VALID,
-	.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE
-		   | SNDRV_PCM_FMTBIT_S32_LE,
+	/*
+	 * No S24_LE: the memory interfaces have no alignment control
+	 * (hd_align_reg is -1), and in HD mode playback takes the top 24 bits
+	 * of each 32-bit word, so S24_LE samples play 48 dB too quietly.
+	 * Capture is assumed to do the same.
+	 */
+	.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE,
 	.period_bytes_min = 1024,
 	.period_bytes_max = 1024 * 256,
 	.periods_min = 4,
@@ -949,7 +954,6 @@ static struct snd_soc_dai_driver mt2701_afe_pcm_dais[] = {
 			.channels_max = 2,
 			.rates = SNDRV_PCM_RATE_8000_192000,
 			.formats = (SNDRV_PCM_FMTBIT_S16_LE
-				| SNDRV_PCM_FMTBIT_S24_LE
 				| SNDRV_PCM_FMTBIT_S32_LE)
 		},
 		.ops = &mt2701_single_memif_dai_ops,
@@ -963,7 +967,6 @@ static struct snd_soc_dai_driver mt2701_afe_pcm_dais[] = {
 			.channels_max = 8,
 			.rates = SNDRV_PCM_RATE_8000_192000,
 			.formats = (SNDRV_PCM_FMTBIT_S16_LE
-				| SNDRV_PCM_FMTBIT_S24_LE
 				| SNDRV_PCM_FMTBIT_S32_LE)
 
 		},
@@ -978,7 +981,6 @@ static struct snd_soc_dai_driver mt2701_afe_pcm_dais[] = {
 			.channels_max = 2,
 			.rates = SNDRV_PCM_RATE_8000_48000,
 			.formats = (SNDRV_PCM_FMTBIT_S16_LE
-				| SNDRV_PCM_FMTBIT_S24_LE
 				| SNDRV_PCM_FMTBIT_S32_LE)
 		},
 		.ops = &mt2701_single_memif_dai_ops,
@@ -992,7 +994,6 @@ static struct snd_soc_dai_driver mt2701_afe_pcm_dais[] = {
 			.channels_max = 2,
 			.rates = SNDRV_PCM_RATE_8000_192000,
 			.formats = (SNDRV_PCM_FMTBIT_S16_LE
-				| SNDRV_PCM_FMTBIT_S24_LE
 				| SNDRV_PCM_FMTBIT_S32_LE)
 
 		},
