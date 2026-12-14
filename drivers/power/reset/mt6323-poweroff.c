@@ -12,6 +12,7 @@
 #include <linux/err.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
+#include <linux/nmi.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/mfd/mt6323/registers.h>
@@ -28,6 +29,16 @@ struct mt6323_pwrc {
 
 /* PWRKEY_DEB in CHRSTATUS: 1 while the power key is released */
 #define MT6323_PWRKEY_RELEASED		BIT(1)
+/* RGS_CHRDET in CHR_CON0: a charger is attached */
+#define MT6323_CHRDET			BIT(5)
+
+static bool mt6323_reg_bit(struct mt6323_pwrc *pwrc, unsigned int reg,
+			   unsigned int bit)
+{
+	unsigned int val;
+
+	return !regmap_read(pwrc->regmap, reg, &val) && (val & bit);
+}
 
 /*
  * Boards with an external power controller (the Sony NW-A45's CMIC) hold
@@ -51,28 +62,78 @@ static void mt6323_release_power_hold(struct mt6323_pwrc *pwrc)
 	dev_warn(pwrc->dev, "power key still pressed\n");
 }
 
-static int mt6323_do_pwroff(struct sys_off_data *data)
+/* PWRBB low: the PMIC powers down, unless a charger keeps it up */
+static void mt6323_bbpu_power_down(struct mt6323_pwrc *pwrc)
 {
-	struct mt6323_pwrc *pwrc = data->cb_data;
 	unsigned int val;
 	int ret;
-
-	if (pwrc->hold_gpio)
-		mt6323_release_power_hold(pwrc);
 
 	regmap_write(pwrc->regmap, pwrc->base + RTC_BBPU, RTC_BBPU_KEY);
 	regmap_write(pwrc->regmap, pwrc->base + RTC_WRTGR_MT6323, 1);
 
-	ret = regmap_read_poll_timeout(pwrc->regmap,
+	ret = regmap_read_poll_timeout_atomic(pwrc->regmap,
 					pwrc->base + RTC_BBPU, val,
 					!(val & RTC_BBPU_CBUSY),
 					MTK_RTC_POLL_DELAY_US,
 					MTK_RTC_POLL_TIMEOUT);
 	if (ret)
 		dev_err(pwrc->dev, "failed to write BBPU: %d\n", ret);
+}
 
-	/* Wait some time until system down, otherwise, notice with a warn */
+/*
+ * With a charger attached the PMIC stays up (the vendor kernel restarts
+ * into its power-off charging mode here). Stay down instead, the charger
+ * charging on its own, until the cable goes, when the power-down above
+ * completes, or the power key is pressed, when the device starts again.
+ * The watchdog was stopped for the power-off; the lockup detector, which
+ * would take the other, stopped, CPU for locked up, is stopped here.
+ */
+static void mt6323_wait_charger(struct mt6323_pwrc *pwrc)
+{
+	unsigned int held = 0;
+
+	lockup_detector_soft_poweroff();
+	dev_info(pwrc->dev, "charger attached: off until it is removed or the power key is pressed\n");
+	for (;;) {
+		if (!mt6323_reg_bit(pwrc, MT6323_CHR_CON0, MT6323_CHRDET)) {
+			mt6323_bbpu_power_down(pwrc);
+			mdelay(1000);
+			if (!mt6323_reg_bit(pwrc, MT6323_CHR_CON0,
+					    MT6323_CHRDET))
+				return;
+			continue;	/* back again */
+		}
+		if (!mt6323_reg_bit(pwrc, MT6323_CHRSTATUS,
+				    MT6323_PWRKEY_RELEASED))
+			held += 20;
+		else
+			held = 0;
+		/* the PMIC debounces the key: a short tap is enough */
+		if (held >= 60) {
+			dev_info(pwrc->dev, "power key: starting again\n");
+			do_kernel_restart(NULL);
+			return;
+		}
+		mdelay(20);
+	}
+}
+
+static int mt6323_do_pwroff(struct sys_off_data *data)
+{
+	struct mt6323_pwrc *pwrc = data->cb_data;
+
+	if (pwrc->hold_gpio)
+		mt6323_release_power_hold(pwrc);
+
+	mt6323_bbpu_power_down(pwrc);
+
+	/* Wait some time until system down */
 	mdelay(1000);
+
+	if (mt6323_reg_bit(pwrc, MT6323_CHR_CON0, MT6323_CHRDET)) {
+		mt6323_wait_charger(pwrc);
+		mdelay(1000);
+	}
 
 	WARN_ONCE(1, "Unable to power off system\n");
 
