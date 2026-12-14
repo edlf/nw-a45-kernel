@@ -157,6 +157,15 @@
 		};
 	};
 
+	/* HOLD has a board pull-up: Sony's key driver turns the pad's off */
+	hold_pins: hold {
+		pins-hold {
+			pinmux = <MT2701_PIN_29_EINT7__FUNC_GPIO29>;
+			input-enable;
+			bias-disable;
+		};
+	};
+
 	/* bias as the boot loader leaves it (board pull-ups) */
 	i2c0_pins: i2c0-default {
 		pins-bus {
@@ -453,6 +462,24 @@
 			linux,input-type = <EV_SW>;
 			linux,code = <SW_HEADPHONE_INSERT>;
 			debounce-interval = <100>;
+		};
+	};
+
+	/*
+	 * The HOLD slider (GPIO29 / EINT 7, low when on), as Sony's key
+	 * driver (wm_key.ko, loaded with eint_num_key_wake=6) reads it.
+	 */
+	hold-switch {
+		compatible = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&hold_pins>;
+
+		switch-hold {
+			label = "hold";
+			gpios = <&pio 29 GPIO_ACTIVE_LOW>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_ROTATE_LOCK>;
+			debounce-interval = <50>;
 		};
 	};
 
