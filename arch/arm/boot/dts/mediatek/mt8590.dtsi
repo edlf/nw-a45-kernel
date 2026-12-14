@@ -223,6 +223,13 @@
 		};
 
 		/* SPM: the MT2701 power domains (CONN at SPM+0x280, as the vendor's) */
+		/* the SPM's sleep side: suspend firmware and its interrupt */
+		spm: sleep-controller@10006000 {
+			compatible = "mediatek,mt8590-spm";
+			reg = <0x10006000 0x1000>;
+			interrupts = <GIC_SPI 117 IRQ_TYPE_LEVEL_LOW>;
+		};
+
 		scpsys: power-controller@10006000 {
 			compatible = "mediatek,mt8590-scpsys", "syscon";
 			reg = <0x10006000 0x1000>;
