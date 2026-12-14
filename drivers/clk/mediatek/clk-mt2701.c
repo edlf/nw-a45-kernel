@@ -720,13 +720,17 @@ static const struct mtk_gate_regs infra_cg_regs = {
 
 static const struct mtk_gate infra_clks[] = {
 	GATE_ICG(CLK_INFRA_DBG, "dbgclk", "axi_sel", 0),
-	GATE_ICG(CLK_INFRA_SMI, "smi_ck", "mm_sel", 1),
+	/* the display's path to memory, see clk-mt2701-mm.c */
+	GATE_MTK_FLAGS(CLK_INFRA_SMI, "smi_ck", "mm_sel", &infra_cg_regs, 1,
+		       &mtk_clk_gate_ops_setclr, CLK_IS_CRITICAL),
 	GATE_ICG(CLK_INFRA_QAXI_CM4, "cm4_ck", "axi_sel", 2),
 	GATE_ICG(CLK_INFRA_AUD_SPLIN_B, "audio_splin_bck", "hadds2pll_294m", 4),
 	GATE_ICG(CLK_INFRA_AUDIO, "audio_ck", "clk26m", 5),
 	GATE_ICG(CLK_INFRA_EFUSE, "efuse_ck", "clk26m", 6),
 	GATE_ICG(CLK_INFRA_L2C_SRAM, "l2c_sram_ck", "mm_sel", 7),
-	GATE_ICG(CLK_INFRA_M4U, "m4u_ck", "mem_sel", 8),
+	/* the display's memory traffic passes through the M4U, used or not */
+	GATE_MTK_FLAGS(CLK_INFRA_M4U, "m4u_ck", "mem_sel", &infra_cg_regs, 8,
+		       &mtk_clk_gate_ops_setclr, CLK_IS_CRITICAL),
 	GATE_ICG(CLK_INFRA_CONNMCU, "connsys_bus", "wbg_dig_ck_416m", 12),
 	GATE_ICG(CLK_INFRA_TRNG, "trng_ck", "axi_sel", 13),
 	GATE_ICG(CLK_INFRA_RAMBUFIF, "rambufif_ck", "mem_sel", 14),
