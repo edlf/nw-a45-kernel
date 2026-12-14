@@ -120,6 +120,28 @@
 		states = <3300000 0>, <1800000 1>;
 	};
 
+	/*
+	 * The NFC controller's supplies, as on Sony's BBDMP3 board: GPIO23
+	 * switches its 2.9 V LDO, GPIO38 its 1.8 V one
+	 */
+	nfc_vbat: regulator-nfc-vbat {
+		compatible = "regulator-fixed";
+		regulator-name = "nfc_vbat";
+		regulator-min-microvolt = <2900000>;
+		regulator-max-microvolt = <2900000>;
+		gpio = <&pio 23 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	nfc_vdd: regulator-nfc-vdd {
+		compatible = "regulator-fixed";
+		regulator-name = "nfc_vdd";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&pio 38 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
 	emmc_vcc: regulator-emmc-vcc {
 		compatible = "regulator-fixed";
 		regulator-name = "vemc_3v3";
@@ -523,6 +545,21 @@
 		compatible = "silabs,si470x";
 		reg = <0x10>;
 		reset-gpios = <&pio 278 GPIO_ACTIVE_HIGH>;
+	};
+
+	/*
+	 * Sony CXD225x NFC controller (NCI), for one-touch pairing. Its
+	 * interrupt is GPIO46 (EINT28), low while a packet waits; the
+	 * controller drives it while powered, and it is only enabled then.
+	 */
+	nfc@28 {
+		compatible = "sony,cxd225x";
+		reg = <0x28>;
+		interrupts-extended = <&pio 28 IRQ_TYPE_LEVEL_LOW>;
+		vbat-supply = <&nfc_vbat>;
+		vdd-supply = <&nfc_vdd>;
+		reset-gpios = <&pio 123 GPIO_ACTIVE_LOW>;
+		wake-gpios = <&pio 200 GPIO_ACTIVE_HIGH>;
 	};
 
 	charger@6b {
