@@ -32,8 +32,7 @@
 	 * Sony's table for the default speed grade (mt_cpufreq.c, PTP level
 	 * 0); faster grades need a fuse read and are left out. With an MT6323
 	 * PMIC, VPROC also feeds the SoC core: Sony keeps it at 1.15 V or more
-	 * on such boards. At 1300 MHz the eMMC needs a bus clock below 50 MHz
-	 * (see the board's mmc3 node).
+	 * on such boards.
 	 */
 	cpu_opp_table: opp-table {
 		compatible = "operating-points-v2";

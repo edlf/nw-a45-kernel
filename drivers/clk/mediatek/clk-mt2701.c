@@ -239,6 +239,24 @@ static const char * const msdc30_parents[] = {
 	"univpll2_d4"
 };
 
+/*
+ * MSDC3 (the eMMC 5.0 host) has its own mux: input 1 is MSDCPLL itself
+ * and input 5 is MSDCPLL / 2, as in the vendor clock manager
+ * (MT_MUX_MSDC30_3, 400/182/136/156/200/100/50 MHz). With the generic
+ * table, "msdcpll_d2" ran the eMMC at twice the clock mtk-sd computed:
+ * measured 153 MiB/s in "DDR52" mode on MT8590.
+ */
+static const char * const msdc30_3_parents[] = {
+	"clk26m",
+	"msdcpll_ck",
+	"syspll2_d2",
+	"syspll1_d4",
+	"univpll1_d4",
+	"msdcpll_d2",
+	"msdcpll_d4",
+	"msdcpll_d8"
+};
+
 static const char * const aud_intbus_parents[] = {
 	"clk26m",
 	"syspll1_d4",
@@ -334,10 +352,13 @@ static const char * const nfi2x_parents[] = {
 	"clk26m"
 };
 
+/*
+ * Input 2 is 182 MHz and there are only three inputs, as in the vendor
+ * clock manager (MT_MUX_EMMC_HCLK) and measured on MT8590.
+ */
 static const char * const emmc_hclk_parents[] = {
 	"clk26m",
 	"syspll1_d2",
-	"syspll1_d4",
 	"syspll2_d2"
 };
 
@@ -569,7 +590,7 @@ static const struct mtk_composite top_muxes[] = {
 
 	MUX_GATE(CLK_TOP_HDMIRX26_24_SEL, "hdmirx26_24_sel", hdmirx_parents,
 		0x00E0, 0, 1, 7),
-	MUX_GATE(CLK_TOP_MSDC30_3_SEL, "msdc30_3_sel", msdc30_parents,
+	MUX_GATE(CLK_TOP_MSDC30_3_SEL, "msdc30_3_sel", msdc30_3_parents,
 		0x00E0, 8, 3, 15),
 	MUX_GATE(CLK_TOP_CMSYS_SEL, "cmsys_sel", cmsys_parents,
 		0x00E0, 16, 4, 23),
