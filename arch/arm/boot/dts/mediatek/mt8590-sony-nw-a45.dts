@@ -44,7 +44,7 @@
 		 * differently), so the arch timer gives each CPU, and the vDSO
 		 * each process, a different time. The GPT is one counter.
 		 */
-		bootargs = "clocksource=timer earlycon pd_ignore_unused console=ttyS0,921600 console=tty0 ramoops.mem_address=0x10dc00 ramoops.mem_size=0x1c00 ramoops.console_size=0x1c00 ramoops.record_size=0 ramoops.pmsg_size=0 ramoops.ftrace_size=0 ramoops.mem_type=1";
+		bootargs = "clocksource=timer earlycon pd_ignore_unused console=ttyS0,921600 vt.global_cursor_default=0 ramoops.mem_address=0x10dc00 ramoops.mem_size=0x1c00 ramoops.console_size=0x1c00 ramoops.record_size=0 ramoops.pmsg_size=0 ramoops.ftrace_size=0 ramoops.mem_type=1";
 
 		/*
 		 * U-Boot leaves the panel scanning this RGB565 buffer at the
