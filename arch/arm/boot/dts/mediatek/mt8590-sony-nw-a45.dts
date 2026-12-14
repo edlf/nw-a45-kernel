@@ -516,6 +516,19 @@
 		regulators {
 			compatible = "mediatek,mt6323-regulator";
 
+			/*
+			 * CPU supply, scaled with the CPU clock. It also feeds the
+			 * SoC core: the eMMC fails its reads at 1.30 V.
+			 */
+			mt6323_vproc_reg: buck_vproc {
+				regulator-name = "vproc";
+				regulator-min-microvolt = <1150000>;
+				regulator-max-microvolt = <1200000>;
+				regulator-ramp-delay = <12500>;
+				regulator-always-on;
+				regulator-boot-on;
+			};
+
 			mt6323_vcn28_reg: ldo_vcn28 {
 				regulator-name = "vcn28";
 				regulator-min-microvolt = <2800000>;
@@ -610,4 +623,12 @@
 	no-sd;
 	no-sdio;
 	status = "okay";
+};
+
+&cpu0 {
+	proc-supply = <&mt6323_vproc_reg>;
+};
+
+&cpu1 {
+	proc-supply = <&mt6323_vproc_reg>;
 };

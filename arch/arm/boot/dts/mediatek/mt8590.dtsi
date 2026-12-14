@@ -19,6 +19,7 @@
 #include <dt-bindings/phy/phy.h>
 #include <dt-bindings/power/mt2701-power.h>
 #include <dt-bindings/reset/mt2701-resets.h>
+#include <dt-bindings/thermal/thermal.h>
 #include "mt2701-pinfunc.h"
 
 / {
@@ -27,22 +28,104 @@
 	compatible = "mediatek,mt8590";
 	interrupt-parent = <&sysirq>;
 
+	/*
+	 * Sony's table for the default speed grade (mt_cpufreq.c, PTP level
+	 * 0); faster grades need a fuse read and are left out. With an MT6323
+	 * PMIC, VPROC also feeds the SoC core: Sony keeps it at 1.15 V or more
+	 * on such boards, and its 1300 MHz step at 1.30 V breaks eMMC reads at
+	 * DDR52 here, so that step is left out too.
+	 */
+	cpu_opp_table: opp-table {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-598000000 {
+			opp-hz = /bits/ 64 <598000000>;
+			opp-microvolt = <1150000>;
+		};
+
+		opp-747500000 {
+			opp-hz = /bits/ 64 <747500000>;
+			opp-microvolt = <1150000>;
+		};
+
+		opp-1040000000 {
+			opp-hz = /bits/ 64 <1040000000>;
+			opp-microvolt = <1150000>;
+		};
+
+		opp-1196000000 {
+			opp-hz = /bits/ 64 <1196000000>;
+			opp-microvolt = <1200000>;
+		};
+	};
+
+	/*
+	 * Throttle the CPUs from 85 C, as the vendor kernel's first cooling
+	 * level; its system reset was at 117 C
+	 */
+	thermal-zones {
+		cpu_thermal: cpu-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			thermal-sensors = <&thermal 0>;
+
+			trips {
+				cpu_passive: cpu-passive {
+					temperature = <85000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu-hot {
+					temperature = <95000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
+				cpu-crit {
+					temperature = <117000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+
 	cpus {
 		#address-cells = <1>;
 		#size-cells = <0>;
 		/* Secondary boot through the secure world's mailbox at 0x80002000 */
 		enable-method = "mediatek,mt81xx-tz-smp";
 
-		cpu@0 {
+		cpu0: cpu@0 {
 			device_type = "cpu";
 			compatible = "arm,cortex-a7";
 			reg = <0x0>;
+			clocks = <&infracfg CLK_INFRA_CPUSEL>,
+				 <&apmixedsys CLK_APMIXED_MAINPLL>;
+			clock-names = "cpu", "intermediate";
+			operating-points-v2 = <&cpu_opp_table>;
+			#cooling-cells = <2>;
 		};
 
-		cpu@1 {
+		cpu1: cpu@1 {
 			device_type = "cpu";
 			compatible = "arm,cortex-a7";
 			reg = <0x1>;
+			clocks = <&infracfg CLK_INFRA_CPUSEL>,
+				 <&apmixedsys CLK_APMIXED_MAINPLL>;
+			clock-names = "cpu", "intermediate";
+			operating-points-v2 = <&cpu_opp_table>;
+			#cooling-cells = <2>;
 		};
 	};
 
@@ -216,6 +299,18 @@
 			interrupts = <GIC_PPI 9 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_LEVEL_HIGH)>;
 		};
 
+		efuse: efuse@10206000 {
+			compatible = "mediatek,mt8590-efuse", "mediatek,efuse";
+			reg = <0x10206000 0x1000>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			/* the vendor thermal driver reads 0x424..0x42c */
+			thermal_calibration_data: calib@424 {
+				reg = <0x424 0xc>;
+			};
+		};
+
 		apmixedsys: syscon@10209000 {
 			compatible = "mediatek,mt2701-apmixedsys", "syscon";
 			reg = <0x10209000 0x1000>;
@@ -305,6 +400,21 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
+		};
+
+		thermal: thermal@1100b000 {
+			#thermal-sensor-cells = <1>;
+			compatible = "mediatek,mt2701-thermal";
+			reg = <0x1100b000 0x1000>;
+			interrupts = <GIC_SPI 70 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&pericfg CLK_PERI_THERM>, <&pericfg CLK_PERI_AUXADC>;
+			clock-names = "therm", "auxadc";
+			resets = <&pericfg MT2701_PERI_THERM_SW_RST>;
+			reset-names = "therm";
+			mediatek,auxadc = <&auxadc>;
+			mediatek,apmixedsys = <&apmixedsys>;
+			nvmem-cells = <&thermal_calibration_data>;
+			nvmem-cell-names = "calibration-data";
 		};
 
 		btif: serial@1100c000 {
