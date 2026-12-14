@@ -61,6 +61,15 @@ config NFC_VIRTUAL_NCI
 	  If unsure, say N.
 
 source "drivers/nfc/fdp/Kconfig"
+config NFC_CXD225X
+	tristate "Sony CXD225x NFC controller on I2C"
+	depends on I2C && NFC_NCI
+	help
+	  Sony's CXD225x NCI controller on I2C, as in the Sony NW-A45.
+	  It is powered only while the NFC device is up.
+
+	  Say Y or M to use it.
+
 source "drivers/nfc/pn544/Kconfig"
 source "drivers/nfc/pn533/Kconfig"
 source "drivers/nfc/microread/Kconfig"
