@@ -189,6 +189,12 @@
 		 * of CPU0's: time udelay() with the GPT instead
 		 */
 		arm,cntvoff-unsynchronised;
+		/*
+		 * Nor does it restore CPU0's offset when CPU0 wakes from a
+		 * power-down in suspend: its virtual counter comes back moved
+		 * by high bits (2^34, 2^49 ticks). Time suspend with the RTC.
+		 */
+		arm,no-tick-in-suspend;
 	};
 
 	soc {
