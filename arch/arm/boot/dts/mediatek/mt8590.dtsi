@@ -494,6 +494,43 @@
 		};
 
 		/*
+		 * GPU: a Mali-450 (vendor kernel: CONFIG_MALI450, 1 to 4 pixel
+		 * processors as fused, read from the efuse by the vendor driver),
+		 * laid out as on the MT7623. lima skips the pixel processors that
+		 * are not there.
+		 */
+		g3dsys: syscon@13000000 {
+			compatible = "mediatek,mt2701-g3dsys", "syscon";
+			reg = <0x13000000 0x200>;
+			#clock-cells = <1>;
+			#reset-cells = <1>;
+		};
+
+		gpu: gpu@13040000 {
+			compatible = "mediatek,mt7623-mali", "arm,mali-450";
+			reg = <0x13040000 0x30000>;
+			interrupts = <GIC_SPI 170 IRQ_TYPE_LEVEL_LOW>,
+				     <GIC_SPI 171 IRQ_TYPE_LEVEL_LOW>,
+				     <GIC_SPI 172 IRQ_TYPE_LEVEL_LOW>,
+				     <GIC_SPI 173 IRQ_TYPE_LEVEL_LOW>,
+				     <GIC_SPI 174 IRQ_TYPE_LEVEL_LOW>,
+				     <GIC_SPI 175 IRQ_TYPE_LEVEL_LOW>,
+				     <GIC_SPI 176 IRQ_TYPE_LEVEL_LOW>,
+				     <GIC_SPI 177 IRQ_TYPE_LEVEL_LOW>,
+				     <GIC_SPI 178 IRQ_TYPE_LEVEL_LOW>,
+				     <GIC_SPI 179 IRQ_TYPE_LEVEL_LOW>,
+				     <GIC_SPI 180 IRQ_TYPE_LEVEL_LOW>;
+			interrupt-names = "gp", "gpmmu", "pp0", "ppmmu0", "pp1",
+					  "ppmmu1", "pp2", "ppmmu2", "pp3", "ppmmu3",
+					  "pp";
+			clocks = <&topckgen CLK_TOP_MMPLL>,
+				 <&g3dsys CLK_G3DSYS_CORE>;
+			clock-names = "bus", "core";
+			power-domains = <&scpsys MT2701_POWER_DOMAIN_MFG>;
+			resets = <&g3dsys MT2701_G3DSYS_CORE_RST>;
+		};
+
+		/*
 		 * Display: the MT2701 main path, OVL -> RDMA0 -> COLOR -> BLS ->
 		 * DSI. No IOMMU yet: the engines read physical addresses (SMI
 		 * bypass, as the boot loader leaves it).
