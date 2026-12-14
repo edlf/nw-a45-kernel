@@ -14,6 +14,7 @@
 
 /* kernel includes */
 #include <linux/kernel.h>
+#include <linux/workqueue.h>
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/sched.h>
@@ -181,6 +182,7 @@ struct si470x_device {
 #if IS_ENABLED(CONFIG_I2C_SI470X)
 	struct i2c_client *client;
 	struct gpio_desc *gpio_reset;
+	struct delayed_work poll_work;	/* without an interrupt line */
 #endif
 };
 
