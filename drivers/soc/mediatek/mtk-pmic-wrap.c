@@ -1450,7 +1450,7 @@ static int pwrap_read16(struct pmic_wrapper *wrp, u32 adr, u32 *rdata)
 	int ret;
 	u32 val;
 
-	ret = readx_poll_timeout(pwrap_is_fsm_idle, wrp, tmp, tmp,
+	ret = readx_poll_timeout_atomic(pwrap_is_fsm_idle, wrp, tmp, tmp,
 				 PWRAP_POLL_DELAY_US, PWRAP_POLL_TIMEOUT_US);
 	if (ret) {
 		pwrap_leave_fsm_vldclr(wrp);
@@ -1463,7 +1463,7 @@ static int pwrap_read16(struct pmic_wrapper *wrp, u32 adr, u32 *rdata)
 		val = (adr >> 1) << 16;
 	pwrap_writel(wrp, val, PWRAP_WACS2_CMD);
 
-	ret = readx_poll_timeout(pwrap_is_fsm_vldclr, wrp, tmp, tmp,
+	ret = readx_poll_timeout_atomic(pwrap_is_fsm_vldclr, wrp, tmp, tmp,
 				 PWRAP_POLL_DELAY_US, PWRAP_POLL_TIMEOUT_US);
 	if (ret)
 		return ret;
@@ -1486,7 +1486,7 @@ static int pwrap_read32(struct pmic_wrapper *wrp, u32 adr, u32 *rdata)
 
 	*rdata = 0;
 	for (msb = 0; msb < 2; msb++) {
-		ret = readx_poll_timeout(pwrap_is_fsm_idle, wrp, tmp, tmp,
+		ret = readx_poll_timeout_atomic(pwrap_is_fsm_idle, wrp, tmp, tmp,
 					 PWRAP_POLL_DELAY_US, PWRAP_POLL_TIMEOUT_US);
 
 		if (ret) {
@@ -1497,7 +1497,7 @@ static int pwrap_read32(struct pmic_wrapper *wrp, u32 adr, u32 *rdata)
 		pwrap_writel(wrp, ((msb << 30) | (adr << 16)),
 			     PWRAP_WACS2_CMD);
 
-		ret = readx_poll_timeout(pwrap_is_fsm_vldclr, wrp, tmp, tmp,
+		ret = readx_poll_timeout_atomic(pwrap_is_fsm_vldclr, wrp, tmp, tmp,
 					 PWRAP_POLL_DELAY_US, PWRAP_POLL_TIMEOUT_US);
 		if (ret)
 			return ret;
@@ -1521,7 +1521,7 @@ static int pwrap_write16(struct pmic_wrapper *wrp, u32 adr, u32 wdata)
 	bool tmp;
 	int ret;
 
-	ret = readx_poll_timeout(pwrap_is_fsm_idle, wrp, tmp, tmp,
+	ret = readx_poll_timeout_atomic(pwrap_is_fsm_idle, wrp, tmp, tmp,
 				 PWRAP_POLL_DELAY_US, PWRAP_POLL_TIMEOUT_US);
 	if (ret) {
 		pwrap_leave_fsm_vldclr(wrp);
@@ -1545,7 +1545,7 @@ static int pwrap_write32(struct pmic_wrapper *wrp, u32 adr, u32 wdata)
 	int ret, msb, rdata;
 
 	for (msb = 0; msb < 2; msb++) {
-		ret = readx_poll_timeout(pwrap_is_fsm_idle, wrp, tmp, tmp,
+		ret = readx_poll_timeout_atomic(pwrap_is_fsm_idle, wrp, tmp, tmp,
 					 PWRAP_POLL_DELAY_US, PWRAP_POLL_TIMEOUT_US);
 		if (ret) {
 			pwrap_leave_fsm_vldclr(wrp);
@@ -1619,7 +1619,7 @@ static int pwrap_reset_spislave(struct pmic_wrapper *wrp)
 		pwrap_writel(wrp, wrp->master->spi_w | PWRAP_MAN_CMD_OP_OUTS,
 				PWRAP_MAN_CMD);
 
-	ret = readx_poll_timeout(pwrap_is_sync_idle, wrp, tmp, tmp,
+	ret = readx_poll_timeout_atomic(pwrap_is_sync_idle, wrp, tmp, tmp,
 				 PWRAP_POLL_DELAY_US, PWRAP_POLL_TIMEOUT_US);
 	if (ret) {
 		dev_err(wrp->dev, "%s fail, ret=%d\n", __func__, ret);
@@ -1680,7 +1680,7 @@ static int pwrap_init_dual_io(struct pmic_wrapper *wrp)
 		pwrap_write(wrp, wrp->slave->comp_dew_regs[PWRAP_DEW_DIO_EN], 1);
 
 	/* Check IDLE & INIT_DONE in advance */
-	ret = readx_poll_timeout(pwrap_is_fsm_idle_and_sync_idle, wrp, tmp, tmp,
+	ret = readx_poll_timeout_atomic(pwrap_is_fsm_idle_and_sync_idle, wrp, tmp, tmp,
 				 PWRAP_POLL_DELAY_US, PWRAP_POLL_TIMEOUT_US);
 	if (ret) {
 		dev_err(wrp->dev, "%s fail, ret=%d\n", __func__, ret);
@@ -1883,7 +1883,7 @@ static int pwrap_init_cipher(struct pmic_wrapper *wrp)
 	}
 
 	/* wait for cipher data ready@AP */
-	ret = readx_poll_timeout(pwrap_is_cipher_ready, wrp, tmp, tmp,
+	ret = readx_poll_timeout_atomic(pwrap_is_cipher_ready, wrp, tmp, tmp,
 				 PWRAP_POLL_DELAY_US, PWRAP_POLL_TIMEOUT_US);
 	if (ret) {
 		dev_err(wrp->dev, "cipher data ready@AP fail, ret=%d\n", ret);
@@ -1891,7 +1891,7 @@ static int pwrap_init_cipher(struct pmic_wrapper *wrp)
 	}
 
 	/* wait for cipher data ready@PMIC */
-	ret = readx_poll_timeout(pwrap_is_pmic_cipher_ready, wrp, tmp, tmp,
+	ret = readx_poll_timeout_atomic(pwrap_is_pmic_cipher_ready, wrp, tmp, tmp,
 				 PWRAP_POLL_DELAY_US, PWRAP_POLL_TIMEOUT_US);
 	if (ret) {
 		dev_err(wrp->dev,
@@ -1901,7 +1901,7 @@ static int pwrap_init_cipher(struct pmic_wrapper *wrp)
 
 	/* wait for cipher mode idle */
 	pwrap_write(wrp, wrp->slave->dew_regs[PWRAP_DEW_CIPHER_MODE], 0x1);
-	ret = readx_poll_timeout(pwrap_is_fsm_idle_and_sync_idle, wrp, tmp, tmp,
+	ret = readx_poll_timeout_atomic(pwrap_is_fsm_idle_and_sync_idle, wrp, tmp, tmp,
 				 PWRAP_POLL_DELAY_US, PWRAP_POLL_TIMEOUT_US);
 	if (ret) {
 		dev_err(wrp->dev, "cipher mode idle fail, ret=%d\n", ret);
