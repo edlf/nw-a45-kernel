@@ -186,6 +186,8 @@ static int si470x_fops_open(struct file *file)
 		radio->registers[SYSCONFIG1] &= ~SYSCONFIG1_GPIO2;
 		radio->registers[SYSCONFIG1] |= 0x1 << 2;
 		retval = si470x_set_register(radio, SYSCONFIG1);
+		if (!retval && radio->client->irq <= 0)
+			schedule_delayed_work(&radio->poll_work, 0);
 	}
 
 done:
@@ -202,9 +204,12 @@ static int si470x_fops_release(struct file *file)
 {
 	struct si470x_device *radio = video_drvdata(file);
 
-	if (v4l2_fh_is_singular_file(file))
+	if (v4l2_fh_is_singular_file(file)) {
+		if (radio->client->irq <= 0)
+			cancel_delayed_work_sync(&radio->poll_work);
 		/* stop radio */
 		si470x_stop(radio);
+	}
 
 	return v4l2_fh_release(file);
 }
@@ -326,6 +331,22 @@ end:
 	return IRQ_HANDLED;
 }
 
+/*
+ * Without an interrupt line, poll for what it would signal while the
+ * radio is open: seek/tune complete and RDS data.
+ */
+#define SI470X_POLL_MS	40
+
+static void si470x_i2c_poll(struct work_struct *work)
+{
+	struct si470x_device *radio = container_of(work, struct si470x_device,
+						   poll_work.work);
+
+	si470x_i2c_interrupt(0, radio);
+	schedule_delayed_work(&radio->poll_work,
+			      msecs_to_jiffies(SI470X_POLL_MS));
+}
+
 
 /*
  * si470x_i2c_probe - probe for the device
@@ -346,6 +367,7 @@ static int si470x_i2c_probe(struct i2c_client *client)
 	radio->band = 1; /* Default to 76 - 108 MHz */
 	mutex_init(&radio->lock);
 	init_completion(&radio->completion);
+	INIT_DELAYED_WORK(&radio->poll_work, si470x_i2c_poll);
 
 	radio->get_register = si470x_get_register;
 	radio->set_register = si470x_set_register;
@@ -431,13 +453,18 @@ static int si470x_i2c_probe(struct i2c_client *client)
 	radio->rd_index = 0;
 	init_waitqueue_head(&radio->read_queue);
 
-	retval = devm_request_threaded_irq(&client->dev, client->irq, NULL,
-					   si470x_i2c_interrupt,
-					   IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
-					   DRIVER_NAME, radio);
-	if (retval) {
-		dev_err(&client->dev, "Failed to register interrupt\n");
-		goto err_all;
+	if (client->irq > 0) {
+		retval = devm_request_threaded_irq(&client->dev, client->irq,
+						   NULL, si470x_i2c_interrupt,
+						   IRQF_TRIGGER_FALLING |
+						   IRQF_ONESHOT,
+						   DRIVER_NAME, radio);
+		if (retval) {
+			dev_err(&client->dev, "Failed to register interrupt\n");
+			goto err_all;
+		}
+	} else {
+		dev_info(&client->dev, "no interrupt, polling\n");
 	}
 
 	/* register video device */
