@@ -1661,6 +1661,8 @@ static int musb_gadget_vbus_draw(struct usb_gadget *gadget, unsigned mA)
 	return usb_phy_set_power(musb->xceiv, mA);
 }
 
+#define MUSB_PULLUP_OFF		msecs_to_jiffies(500)
+
 static void musb_gadget_work(struct work_struct *work)
 {
 	struct musb *musb;
@@ -1669,7 +1671,25 @@ static void musb_gadget_work(struct work_struct *work)
 	musb = container_of(work, struct musb, gadget_work.work);
 	pm_runtime_get_sync(musb->controller);
 	spin_lock_irqsave(&musb->lock, flags);
-	musb_pullup(musb, musb->softconnect);
+	/*
+	 * A disconnect must reach the host, or it never resets the bus for
+	 * a gadget bound again (as one is when its FunctionFS user reopens
+	 * it): drop D+ if a disconnect and a connect were requested before
+	 * this ran, and keep it down past the host's connect debounce
+	 * (100 ms) before raising it again.
+	 */
+	if (musb->pullup_dropped) {
+		musb->pullup_dropped = 0;
+		musb->pullup_off = jiffies;
+		musb_pullup(musb, 0);
+	}
+	if (musb->softconnect &&
+	    time_before(jiffies, musb->pullup_off + MUSB_PULLUP_OFF)) {
+		schedule_delayed_work(&musb->gadget_work,
+				      musb->pullup_off + MUSB_PULLUP_OFF - jiffies);
+	} else {
+		musb_pullup(musb, musb->softconnect);
+	}
 	spin_unlock_irqrestore(&musb->lock, flags);
 	pm_runtime_put_autosuspend(musb->controller);
 }
@@ -1687,6 +1707,8 @@ static int musb_gadget_pullup(struct usb_gadget *gadget, int is_on)
 	spin_lock_irqsave(&musb->lock, flags);
 	if (is_on != musb->softconnect) {
 		musb->softconnect = is_on;
+		if (!is_on)
+			musb->pullup_dropped = 1;
 		schedule_delayed_work(&musb->gadget_work, 0);
 	}
 	spin_unlock_irqrestore(&musb->lock, flags);
@@ -1817,6 +1839,7 @@ int musb_gadget_setup(struct musb *musb)
 	/* don't support otg protocols */
 	musb->g.is_otg = 0;
 	INIT_DELAYED_WORK(&musb->gadget_work, musb_gadget_work);
+	musb->pullup_off = jiffies - MUSB_PULLUP_OFF;
 	INIT_WORK(&musb->rx_pending_work, musb_rx_pending_work);
 	musb_g_init_endpoints(musb);
 

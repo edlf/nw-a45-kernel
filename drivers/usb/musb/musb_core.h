@@ -400,6 +400,8 @@ struct musb {
 	unsigned		set_address:1;
 	unsigned		test_mode:1;
 	unsigned		softconnect:1;
+	unsigned		pullup_dropped:1;	/* since gadget_work ran */
+	unsigned long		pullup_off;	/* jiffies when D+ was dropped */
 
 	unsigned		flush_irq_work:1;
 
