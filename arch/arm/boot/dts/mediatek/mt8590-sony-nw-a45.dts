@@ -515,6 +515,16 @@
 	 * CHG_SUSPEND (GPIO21) and FORCE_DCIN (GPIO13): those stay as the boot
 	 * loader set them (drawing, input chosen automatically).
 	 */
+	/*
+	 * Si4708 FM tuner. Its audio goes to the codec's AIN2; it has no
+	 * interrupt line (Sony's driver polls), and XRST is GPIO278.
+	 */
+	tuner@10 {
+		compatible = "silabs,si470x";
+		reg = <0x10>;
+		reset-gpios = <&pio 278 GPIO_ACTIVE_HIGH>;
+	};
+
 	charger@6b {
 		compatible = "ti,bq24262";
 		reg = <0x6b>;
