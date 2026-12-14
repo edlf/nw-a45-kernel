@@ -149,6 +149,14 @@
 };
 
 &pio {
+	hp_det_pins: hp-det {
+		pins-det {
+			pinmux = <MT2701_PIN_53_SPI0_CSN__FUNC_GPIO53>;
+			input-enable;
+			bias-pull-down;
+		};
+	};
+
 	/* bias as the boot loader leaves it (board pull-ups) */
 	i2c0_pins: i2c0-default {
 		pins-bus {
@@ -427,6 +435,24 @@
 			label = "previous";
 			linux,code = <KEY_PREVIOUSSONG>;
 			press-threshold-microvolt = <305000>;
+		};
+	};
+
+	/*
+	 * Headphone jack detect: GPIO53 (EINT35), pulled down, low with a
+	 * plug in, as Sony's CXD3778GF platform code reads it (TYPE_A board)
+	 */
+	headphone-detect {
+		compatible = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&hp_det_pins>;
+
+		switch-headphone {
+			label = "headphone";
+			gpios = <&pio 53 GPIO_ACTIVE_LOW>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_HEADPHONE_INSERT>;
+			debounce-interval = <100>;
 		};
 	};
 
