@@ -95,7 +95,7 @@ static const struct mtk_smp_boot_info *mtk_smp_info;
 #define  L1_PDN_ACK		BIT(8)
 #define SPM_PWR_STATUS		0x60c
 #define SPM_PWR_STATUS_S	0x610
-#define  PWR_STA_FC(cpu)	BIT(10 + (cpu))
+#define  PWR_STA_FC(cpu)	BIT(12 - (cpu))	/* CPU1: 11 ... CPU3: 9 */
 #define SPM_SLEEP_TIMER_STA	0x720
 #define  APMCU_SLEEP(cpu)	BIT(15 + (cpu))
 
@@ -203,17 +203,31 @@ static int mtk_cpu_wake(unsigned int cpu)
 	return mtk_cpu_power(cpu, true);
 }
 
-static void __init mtk_hotplug_init(unsigned int max_cpus)
+#define MTK_SPM_MAX_CPUS	4
+
+static void __init mtk_hotplug_init(unsigned int ncpus)
 {
 	struct device_node *np;
+	unsigned int cpu;
 
-	if (max_cpus > 2)
+	if (ncpus > MTK_SPM_MAX_CPUS)
 		return;
 	np = of_find_compatible_node(NULL, NULL, "mediatek,mt8590-scpsys");
 	if (!np)
 		return;
 	mtk_spm_base = of_iomap(np, 0);
 	of_node_put(np);
+	if (!mtk_spm_base)
+		return;
+
+	/*
+	 * The cluster has power domains for four cores; switch off those of
+	 * the cores this SoC does not use, as the vendor kernel does: they
+	 * stay on otherwise, and the SPM will not sleep with them on.
+	 */
+	for (cpu = ncpus; cpu < MTK_SPM_MAX_CPUS; cpu++)
+		if (mtk_cpu_powered(cpu) && mtk_cpu_power(cpu, false))
+			pr_warn("CPU%u: cannot switch off the unused core\n", cpu);
 }
 #else
 static inline int mtk_cpu_wake(unsigned int cpu) { return 0; }
