@@ -6,12 +6,17 @@
  * Author: Shunli Wang <shunli.wang@mediatek.com>
  *         Yingjoe Chen <yingjoe.chen@mediatek.com>
  */
+#include <linux/delay.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/memblock.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/string.h>
 #include <linux/threads.h>
+#include <asm/cacheflush.h>
+#include <asm/cp15.h>
+#include <asm/smp_plat.h>
 
 #define MTK_MAX_CPU		8
 #define MTK_SMP_REG_SIZE	0x1000
@@ -67,6 +72,154 @@ static const struct of_device_id mtk_smp_boot_infos[] __initconst = {
 static void __iomem *mtk_smp_base;
 static const struct mtk_smp_boot_info *mtk_smp_info;
 
+#ifdef CONFIG_HOTPLUG_CPU
+/*
+ * CPU hotplug on MT2701/MT8590 behind the vendor's secure monitor: the
+ * dying core parks itself in WFI with its caches flushed, and the boot
+ * CPU then switches its power off through the SPM, as the vendor kernel
+ * does (spm_mtcmos_ctrl_cpu1). Powered on again, the core starts in the
+ * secure monitor, which releases it through the same mailbox as at boot.
+ */
+#define SPM_POWERON_CONFIG_SET	0x000
+#define  SPM_REGWR_EN		(0xb16 << 16 | BIT(0))
+#define SPM_FC_PWR_CON(cpu)	(0x218 + 4 * ((cpu) - 1))
+#define  PWR_RST_B		BIT(0)
+#define  PWR_ISO		BIT(1)
+#define  PWR_ON			BIT(2)
+#define  PWR_ON_S		BIT(3)
+#define  PWR_CLK_DIS		BIT(4)
+#define  SRAM_CKISO		BIT(5)
+#define  SRAM_ISOINT_B		BIT(6)
+#define SPM_CPU_FC_L1_PDN(cpu)	(0x264 + 8 * ((cpu) - 1))
+#define  L1_PDN			BIT(0)
+#define  L1_PDN_ACK		BIT(8)
+#define SPM_PWR_STATUS		0x60c
+#define SPM_PWR_STATUS_S	0x610
+#define  PWR_STA_FC(cpu)	BIT(10 + (cpu))
+#define SPM_SLEEP_TIMER_STA	0x720
+#define  APMCU_SLEEP(cpu)	BIT(15 + (cpu))
+
+#define MTK_SMP_JUMP_ALT	0x3f4	/* the vendor's NS_SLAVE_BOOT_ADDR */
+
+static void __iomem *mtk_spm_base;
+static DEFINE_SPINLOCK(mtk_spm_lock);
+
+static void mtk_spm_rmw(unsigned int reg, u32 clr, u32 set)
+{
+	writel((readl(mtk_spm_base + reg) & ~clr) | set, mtk_spm_base + reg);
+}
+
+static bool mtk_cpu_powered(unsigned int cpu)
+{
+	return readl(mtk_spm_base + SPM_PWR_STATUS) & PWR_STA_FC(cpu) &&
+	       readl(mtk_spm_base + SPM_PWR_STATUS_S) & PWR_STA_FC(cpu);
+}
+
+static int mtk_cpu_power(unsigned int cpu, bool on)
+{
+	unsigned int con = SPM_FC_PWR_CON(cpu), l1 = SPM_CPU_FC_L1_PDN(cpu);
+	unsigned long flags;
+	u32 val;
+	int ret;
+
+	spin_lock_irqsave(&mtk_spm_lock, flags);
+	writel(SPM_REGWR_EN, mtk_spm_base + SPM_POWERON_CONFIG_SET);
+	if (!on) {
+		mtk_spm_rmw(con, 0, SRAM_CKISO);
+		mtk_spm_rmw(con, SRAM_ISOINT_B, 0);
+		mtk_spm_rmw(l1, 0, L1_PDN);
+		ret = readl_poll_timeout_atomic(mtk_spm_base + l1, val,
+						val & L1_PDN_ACK, 1, 1000);
+		if (ret)
+			goto out;
+		mtk_spm_rmw(con, 0, PWR_ISO);
+		mtk_spm_rmw(con, PWR_RST_B, PWR_CLK_DIS);
+		mtk_spm_rmw(con, PWR_ON, 0);
+		mtk_spm_rmw(con, PWR_ON_S, 0);
+		ret = readx_poll_timeout_atomic(mtk_cpu_powered, cpu, val,
+						!val, 1, 1000);
+	} else {
+		mtk_spm_rmw(con, 0, PWR_ON);
+		udelay(1);
+		mtk_spm_rmw(con, 0, PWR_ON_S);
+		ret = readx_poll_timeout_atomic(mtk_cpu_powered, cpu, val,
+						val, 1, 1000);
+		if (ret)
+			goto out;
+		mtk_spm_rmw(con, PWR_CLK_DIS, 0);
+		mtk_spm_rmw(l1, L1_PDN, 0);
+		ret = readl_poll_timeout_atomic(mtk_spm_base + l1, val,
+						!(val & L1_PDN_ACK), 1, 1000);
+		if (ret)
+			goto out;
+		mtk_spm_rmw(con, 0, SRAM_ISOINT_B);
+		mtk_spm_rmw(con, SRAM_CKISO, 0);
+		mtk_spm_rmw(con, PWR_ISO, 0);
+		mtk_spm_rmw(con, 0, PWR_RST_B);
+	}
+out:
+	spin_unlock_irqrestore(&mtk_spm_lock, flags);
+	return ret;
+}
+
+static bool mtk_cpu_can_disable(unsigned int cpu)
+{
+	return cpu != 0 && mtk_spm_base;
+}
+
+static void mtk_cpu_die(unsigned int cpu)
+{
+	/* out of coherency with clean caches; the boot CPU powers us off */
+	v7_exit_coherency_flush(louis);
+	for (;;)
+		wfi();
+}
+
+static int mtk_cpu_kill(unsigned int cpu)
+{
+	u32 val;
+	int ret;
+
+	/* wait for the core to reach WFI in mtk_cpu_die() */
+	ret = readl_poll_timeout(mtk_spm_base + SPM_SLEEP_TIMER_STA, val,
+				 val & APMCU_SLEEP(cpu), 10, 100000);
+	if (!ret)
+		ret = mtk_cpu_power(cpu, false);
+	if (ret) {
+		pr_err("CPU%u: power off failed (%d)\n", cpu, ret);
+		return 0;
+	}
+
+	return 1;
+}
+
+static int mtk_cpu_wake(unsigned int cpu)
+{
+	if (!mtk_spm_base || mtk_cpu_powered(cpu))
+		return 0;
+
+	writel_relaxed(__pa_symbol(secondary_startup_arm),
+		       mtk_smp_base + MTK_SMP_JUMP_ALT);
+	return mtk_cpu_power(cpu, true);
+}
+
+static void __init mtk_hotplug_init(unsigned int max_cpus)
+{
+	struct device_node *np;
+
+	if (max_cpus > 2)
+		return;
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mt8590-scpsys");
+	if (!np)
+		return;
+	mtk_spm_base = of_iomap(np, 0);
+	of_node_put(np);
+}
+#else
+static inline int mtk_cpu_wake(unsigned int cpu) { return 0; }
+static inline void mtk_hotplug_init(unsigned int max_cpus) { }
+#endif
+
 static int mtk_boot_secondary(unsigned int cpu, struct task_struct *idle)
 {
 	if (!mtk_smp_base)
@@ -74,6 +227,9 @@ static int mtk_boot_secondary(unsigned int cpu, struct task_struct *idle)
 
 	if (!mtk_smp_info->core_keys[cpu-1])
 		return -EINVAL;
+
+	if (mtk_cpu_wake(cpu))
+		return -EIO;
 
 	writel_relaxed(mtk_smp_info->core_keys[cpu-1],
 		mtk_smp_base + mtk_smp_info->core_regs[cpu-1]);
@@ -132,6 +288,8 @@ static void __init __mtk_smp_prepare_cpus(unsigned int max_cpus, int trustzone)
 static void __init mtk_tz_smp_prepare_cpus(unsigned int max_cpus)
 {
 	__mtk_smp_prepare_cpus(max_cpus, 1);
+	if (mtk_smp_info && of_machine_is_compatible("mediatek,mt8590"))
+		mtk_hotplug_init(num_possible_cpus());
 }
 
 static void __init mtk_smp_prepare_cpus(unsigned int max_cpus)
@@ -142,6 +300,11 @@ static void __init mtk_smp_prepare_cpus(unsigned int max_cpus)
 static const struct smp_operations mt81xx_tz_smp_ops __initconst = {
 	.smp_prepare_cpus = mtk_tz_smp_prepare_cpus,
 	.smp_boot_secondary = mtk_boot_secondary,
+#ifdef CONFIG_HOTPLUG_CPU
+	.cpu_can_disable = mtk_cpu_can_disable,
+	.cpu_die = mtk_cpu_die,
+	.cpu_kill = mtk_cpu_kill,
+#endif
 };
 CPU_METHOD_OF_DECLARE(mt81xx_tz_smp, "mediatek,mt81xx-tz-smp", &mt81xx_tz_smp_ops);
 
