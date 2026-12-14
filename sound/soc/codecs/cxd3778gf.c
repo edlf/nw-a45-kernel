@@ -9,7 +9,11 @@
  *
  * The volume steps come from Sony's per-board table, a firmware file
  * (121 rows of 13 bytes, as Sony's userspace loads them): without it the
- * output stays muted.
+ * output stays muted. The file may also hold several named tables (gain
+ * modes), selected with the "Headphone Gain Mode" control:
+ *
+ *	char magic[4] = "CXDV"; le32 version = 1, count (1..16), reserved = 0;
+ *	then count times { char name[32] (NUL-terminated); u8 table[121][13] }
  */
 
 #include <linux/delay.h>
@@ -17,9 +21,11 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/unaligned.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 #include <sound/tlv.h>
@@ -101,6 +107,10 @@ enum {
 #define VOL_STEPS		121
 #define VOL_DEFAULT		20
 #define VOL_FW			"sony/cxd3778gf-hp-vol.bin"
+#define VOL_TABLE_SIZE		(VOL_STEPS * ROW_SIZE)
+#define VOL_MAX_MODES		16
+#define VOL_NAME_LEN		32
+#define VOL_HDR_SIZE		16
 
 struct cxd3778gf {
 	struct device *dev;
@@ -112,6 +122,13 @@ struct cxd3778gf {
 	struct gpio_desc *mute;
 	struct regulator_bulk_data supplies[2];
 	u8 vol_table[VOL_STEPS][ROW_SIZE];
+	/* gain modes: every table of the firmware file, and their names */
+	u8 (*modes)[VOL_STEPS][ROW_SIZE];
+	char mode_names[VOL_MAX_MODES][VOL_NAME_LEN];
+	const char *mode_texts[VOL_MAX_MODES];
+	int num_modes;
+	int mode;
+	struct mutex lock;	/* volume, mode and output power state */
 	bool have_vol;
 	bool lr_reverse;
 	int volume;
@@ -447,11 +464,13 @@ static int cxd3778gf_prepare(struct snd_pcm_substream *substream,
 	cxd_m(cxd, CXD_CLK_OUTPUT, 0x11, 0x11);
 	cxd_m(cxd, CXD_SD_ENABLE, 0x01, 0x01);
 
+	mutex_lock(&cxd->lock);
 	if (!cxd->hp_on) {
 		cxd_w(cxd, CXD_SR_PLAY3, 0x7f);
 		cxd3778gf_hp_on(cxd);
 		cxd3778gf_unmute(cxd);
 	}
+	mutex_unlock(&cxd->lock);
 	return 0;
 }
 
@@ -460,10 +479,12 @@ static void cxd3778gf_shutdown(struct snd_pcm_substream *substream,
 {
 	struct cxd3778gf *cxd = snd_soc_component_get_drvdata(dai->component);
 
+	mutex_lock(&cxd->lock);
 	if (cxd->hp_on) {
 		cxd3778gf_mute(cxd);
 		cxd3778gf_hp_off(cxd);
 	}
+	mutex_unlock(&cxd->lock);
 	cxd_m(cxd, CXD_CLK_OUTPUT, 0x00, 0x11);
 	cxd_w(cxd, CXD_SR_PLAY3, 0x01);
 }
@@ -527,12 +548,64 @@ static int cxd3778gf_vol_put(struct snd_kcontrol *kcontrol,
 
 	if (v < 0 || v >= VOL_STEPS)
 		return -EINVAL;
-	if (v == cxd->volume)
-		return 0;
 
+	mutex_lock(&cxd->lock);
+	if (v == cxd->volume) {
+		mutex_unlock(&cxd->lock);
+		return 0;
+	}
 	cxd->volume = v;
 	if (cxd->hp_on && cxd->have_vol)
 		cxd3778gf_apply_volume(cxd);
+	mutex_unlock(&cxd->lock);
+	return 1;
+}
+
+static int cxd3778gf_mode_info(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_info *uinfo)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct cxd3778gf *cxd = snd_soc_component_get_drvdata(c);
+
+	return snd_ctl_enum_info(uinfo, 1, cxd->num_modes, cxd->mode_texts);
+}
+
+static int cxd3778gf_mode_get(struct snd_kcontrol *kcontrol,
+			      struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct cxd3778gf *cxd = snd_soc_component_get_drvdata(c);
+
+	ucontrol->value.enumerated.item[0] = cxd->mode;
+	return 0;
+}
+
+/*
+ * A new table changes the amplifier gain at the same step: switch it
+ * muted, as Sony's mute order runs, so the step in level does not click.
+ */
+static int cxd3778gf_mode_put(struct snd_kcontrol *kcontrol,
+			      struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct cxd3778gf *cxd = snd_soc_component_get_drvdata(c);
+	unsigned int m = ucontrol->value.enumerated.item[0];
+
+	if (m >= cxd->num_modes)
+		return -EINVAL;
+
+	mutex_lock(&cxd->lock);
+	if (m == cxd->mode) {
+		mutex_unlock(&cxd->lock);
+		return 0;
+	}
+	if (cxd->hp_on)
+		cxd3778gf_mute(cxd);
+	memcpy(cxd->vol_table, cxd->modes[m], VOL_TABLE_SIZE);
+	cxd->mode = m;
+	if (cxd->hp_on)
+		cxd3778gf_unmute(cxd);
+	mutex_unlock(&cxd->lock);
 	return 1;
 }
 
@@ -543,6 +616,13 @@ static const struct snd_kcontrol_new cxd3778gf_controls[] = {
 		.info = cxd3778gf_vol_info,
 		.get = cxd3778gf_vol_get,
 		.put = cxd3778gf_vol_put,
+	},
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Headphone Gain Mode",
+		.info = cxd3778gf_mode_info,
+		.get = cxd3778gf_mode_get,
+		.put = cxd3778gf_mode_put,
 	},
 };
 
@@ -571,6 +651,56 @@ static const struct snd_soc_component_driver cxd3778gf_component = {
 	.endianness = 1,
 };
 
+/*
+ * The volume tables: a bare table (one mode, "Default") or the CXDV
+ * container. Anything else leaves the output muted.
+ */
+static int cxd3778gf_load_tables(struct cxd3778gf *cxd, const u8 *d,
+				 size_t size)
+{
+	u32 version, count, reserved;
+	int i;
+
+	if (size == VOL_TABLE_SIZE) {
+		cxd->modes = devm_kmemdup(cxd->dev, d, size, GFP_KERNEL);
+		if (!cxd->modes)
+			return -ENOMEM;
+		strscpy(cxd->mode_names[0], "Default", VOL_NAME_LEN);
+		cxd->num_modes = 1;
+		goto done;
+	}
+
+	if (size < VOL_HDR_SIZE || memcmp(d, "CXDV", 4))
+		return -EINVAL;
+	version = get_unaligned_le32(d + 4);
+	count = get_unaligned_le32(d + 8);
+	reserved = get_unaligned_le32(d + 12);
+	if (version != 1 || reserved || count < 1 || count > VOL_MAX_MODES ||
+	    size != VOL_HDR_SIZE + count * (VOL_NAME_LEN + VOL_TABLE_SIZE))
+		return -EINVAL;
+
+	cxd->modes = devm_kcalloc(cxd->dev, count, VOL_TABLE_SIZE, GFP_KERNEL);
+	if (!cxd->modes)
+		return -ENOMEM;
+	d += VOL_HDR_SIZE;
+	for (i = 0; i < count; i++) {
+		const u8 *name = d, *table = d + VOL_NAME_LEN;
+
+		if (!memchr(name, 0, VOL_NAME_LEN) || !name[0])
+			return -EINVAL;
+		strscpy(cxd->mode_names[i], name, VOL_NAME_LEN);
+		memcpy(cxd->modes[i], table, VOL_TABLE_SIZE);
+		d += VOL_NAME_LEN + VOL_TABLE_SIZE;
+	}
+	cxd->num_modes = count;
+done:
+	for (i = 0; i < cxd->num_modes; i++)
+		cxd->mode_texts[i] = cxd->mode_names[i];
+	memcpy(cxd->vol_table, cxd->modes[0], VOL_TABLE_SIZE);
+	cxd->mode = 0;
+	return 0;
+}
+
 static void cxd3778gf_disable(void *data)
 {
 	cxd3778gf_power_off(data);
@@ -589,6 +719,11 @@ static int cxd3778gf_i2c_probe(struct i2c_client *client)
 		return -ENOMEM;
 	cxd->dev = dev;
 	cxd->volume = VOL_DEFAULT;
+	mutex_init(&cxd->lock);
+	/* until a table loads, the mode control offers one (muted) item */
+	strscpy(cxd->mode_names[0], "Default", VOL_NAME_LEN);
+	cxd->mode_texts[0] = cxd->mode_names[0];
+	cxd->num_modes = 1;
 	cxd->lr_reverse = of_property_read_bool(dev->of_node,
 						"sony,lr-reverse");
 	i2c_set_clientdata(client, cxd);
@@ -623,15 +758,23 @@ static int cxd3778gf_i2c_probe(struct i2c_client *client)
 
 	ret = firmware_request_nowarn(&fw, VOL_FW, dev);
 	if (!ret) {
-		if (fw->size == sizeof(cxd->vol_table)) {
-			memcpy(cxd->vol_table, fw->data, fw->size);
-			cxd->have_vol = true;
-		}
+		ret = cxd3778gf_load_tables(cxd, fw->data, fw->size);
 		release_firmware(fw);
+		if (ret == -ENOMEM)
+			return ret;
+		if (!ret) {
+			cxd->have_vol = true;
+		} else {
+			strscpy(cxd->mode_names[0], "Default", VOL_NAME_LEN);
+			cxd->num_modes = 1;
+		}
 	}
 	if (!cxd->have_vol)
-		dev_warn(dev, "no volume table %s: output stays muted\n",
+		dev_warn(dev, "no usable volume table %s: output stays muted\n",
 			 VOL_FW);
+	else
+		dev_info(dev, "%d gain mode(s), default \"%s\"\n",
+			 cxd->num_modes, cxd->mode_names[0]);
 
 	ret = cxd3778gf_power_on(cxd);
 	if (ret)
