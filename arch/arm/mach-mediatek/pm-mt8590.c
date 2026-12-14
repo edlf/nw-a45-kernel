@@ -217,7 +217,93 @@ static const u32 pcm_suspend_vec[] = {
 #define WDT_GUARD_LENGTH	0x0000f008	/* about 30 s */
 #define WDT_RESTART_KEY		0x1971
 
-static void __iomem *spm, *wdt;
+/*
+ * The vendor's spm_lp_setting_before/after(WARM_SLEEP): switch off clock
+ * muxes nothing uses while asleep, and UNIVPLL. Each entry is a clock
+ * config word (0x90 ... 0xf0, set at +4, clear at +8) and its gate bits.
+ */
+#define TOPCKGEN_BASE		0x10000000
+#define APMIXED_BASE		0x10209000
+#define UNIVPLL_CON0		0x220
+#define  UNIVPLL_EN		BIT(0)
+#define  UNIVPLL_OUT_EN		BIT(24)
+#define UNIVPLL_PWR_CON0	0x22c
+#define  PLL_PWR_ON		BIT(0)
+#define  PLL_ISO_EN		BIT(1)
+
+static const struct {
+	u16 cfg;
+	u32 gates;
+} sleep_mux_gates[] = {
+	{ 0x90, BIT(31) },
+	{ 0xa0, BIT(31) },			/* emmc_hclk */
+	{ 0xb0, BIT(7) },			/* flash */
+	{ 0xc0, BIT(7) | BIT(15) | BIT(23) | BIT(31) },	/* hdmirx, intdir, asm */
+	{ 0xd0, BIT(15) | BIT(31) },		/* ethif */
+	{ 0xe0, BIT(23) },			/* cmsys */
+	{ 0xf0, BIT(15) | BIT(23) },		/* 8bdac, aud2dvd */
+};
+
+static void __iomem *spm, *wdt, *topck, *apmixed;
+static u32 mux_cfg[ARRAY_SIZE(sleep_mux_gates)];
+static bool univpll_was_on;
+
+/* for tests and comparison: the vendor's clock and PLL switch-off */
+static bool lp_setting = true;
+module_param(lp_setting, bool, 0644);
+
+static void lp_setting_before(void)
+{
+	u32 con0;
+	int i;
+
+	if (!lp_setting || !topck || !apmixed)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(sleep_mux_gates); i++) {
+		mux_cfg[i] = readl(topck + sleep_mux_gates[i].cfg);
+		writel(sleep_mux_gates[i].gates,
+		       topck + sleep_mux_gates[i].cfg + 4);
+	}
+
+	con0 = readl(apmixed + UNIVPLL_CON0);
+	univpll_was_on = con0 & UNIVPLL_EN;
+	if (univpll_was_on) {
+		writel(con0 & ~UNIVPLL_OUT_EN, apmixed + UNIVPLL_CON0);
+		writel(con0 & ~(UNIVPLL_OUT_EN | UNIVPLL_EN),
+		       apmixed + UNIVPLL_CON0);
+		writel(readl(apmixed + UNIVPLL_PWR_CON0) | PLL_ISO_EN,
+		       apmixed + UNIVPLL_PWR_CON0);
+		writel(readl(apmixed + UNIVPLL_PWR_CON0) & ~PLL_PWR_ON,
+		       apmixed + UNIVPLL_PWR_CON0);
+	}
+}
+
+static void lp_setting_after(void)
+{
+	int i;
+
+	if (!lp_setting || !topck || !apmixed)
+		return;
+
+	if (univpll_was_on) {
+		writel(readl(apmixed + UNIVPLL_PWR_CON0) | PLL_PWR_ON,
+		       apmixed + UNIVPLL_PWR_CON0);
+		udelay(1);
+		writel(readl(apmixed + UNIVPLL_PWR_CON0) & ~PLL_ISO_EN,
+		       apmixed + UNIVPLL_PWR_CON0);
+		writel(readl(apmixed + UNIVPLL_CON0) | UNIVPLL_EN,
+		       apmixed + UNIVPLL_CON0);
+		udelay(20);
+		writel(readl(apmixed + UNIVPLL_CON0) | UNIVPLL_OUT_EN,
+		       apmixed + UNIVPLL_CON0);
+	}
+
+	/* ungate only what was running before */
+	for (i = ARRAY_SIZE(sleep_mux_gates) - 1; i >= 0; i--)
+		writel(sleep_mux_gates[i].gates & ~mux_cfg[i],
+		       topck + sleep_mux_gates[i].cfg + 8);
+}
 static DEFINE_SPINLOCK(spm_lock);
 
 /* for tests: wake by the SPM's own timer after this many seconds */
@@ -392,6 +478,8 @@ static int mt8590_pm_enter(suspend_state_t state)
 	spm_w(SPM_SLEEP_ISR_MASK,
 	      (spm_r(SPM_SLEEP_ISR_MASK) & ISR_TWAM) | ISRM_PCM_IRQ_AUX);
 
+	lp_setting_before();
+
 	/* keep the CPU and INFRA/DDRPHY powered; lock the INFRA DCM */
 	clk = spm_r(SPM_CLK_CON) & ~(CC_DISABLE_DORM_PWR | CC_DISABLE_INFRA_PWR);
 	spm_w(SPM_CLK_CON, clk | CC_DISABLE_DORM_PWR | CC_DISABLE_INFRA_PWR |
@@ -427,6 +515,7 @@ static int mt8590_pm_enter(suspend_state_t state)
 	spm_w(SPM_SLEEP_ISR_MASK, spm_r(SPM_SLEEP_ISR_MASK) | ISRM_ALL_EXC_TWAM);
 	spm_w(SPM_SLEEP_ISR_STATUS, ISR_PCM_RETURN);
 	spm_w(SPM_PCM_SW_INT_CLEAR, BIT(0));
+	lp_setting_after();
 	spin_unlock_irqrestore(&spm_lock, flags);
 
 	if (!ret)
@@ -460,6 +549,8 @@ static int __init mt8590_pm_init(void)
 	}
 
 	wdt = ioremap(TOPRGU_BASE, 0x100);
+	topck = ioremap(TOPCKGEN_BASE, 0x100);
+	apmixed = ioremap(APMIXED_BASE, 0x400);
 	spm_init();
 	ret = request_irq(irq, spm_irq, IRQF_NO_SUSPEND, "mt8590-spm", NULL);
 	if (ret)
