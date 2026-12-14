@@ -14,6 +14,7 @@
 #include <linux/of_address.h>
 #include <linux/string.h>
 #include <linux/threads.h>
+#include "mediatek.h"
 #include <asm/cacheflush.h>
 #include <asm/cp15.h>
 #include <asm/smp_plat.h>
@@ -191,6 +192,50 @@ static int mtk_cpu_kill(unsigned int cpu)
 	}
 
 	return 1;
+}
+
+/*
+ * The TEE sends a core it brings out of reset, CPU0 woken from a power-down
+ * among them, to this address.
+ */
+void mtk_smp_set_resume_addr(phys_addr_t pa)
+{
+	if (mtk_smp_base)
+		writel(pa, mtk_smp_base + MTK_SMP_JUMP_ALT);
+}
+
+/* where a core powered on only to be powered off again waits: WFI, for good */
+static void __naked mtk_cpu_park(void)
+{
+	asm volatile("1:	dsb\n"
+		     "	wfi\n"
+		     "	b	1b");
+}
+
+/*
+ * Power a core on and, once it waits in WFI, off again: the vendor's
+ * workaround for Cortex-A7 erratum 802022, after the cluster was powered
+ * down. The TEE is told to park the core; should it send it to the
+ * mailbox instead, the mailbox leads to a WFI loop too.
+ */
+int mtk_cpu_power_cycle(unsigned int cpu)
+{
+	u32 val;
+	int ret;
+
+	if (!mtk_spm_base || mtk_cpu_powered(cpu))
+		return -EBUSY;
+
+	mtk_smp_set_resume_addr(__pa_symbol(mtk_cpu_park));
+	ret = mtk_cpu_power(cpu, true);
+	if (!ret)
+		ret = readl_poll_timeout_atomic(mtk_spm_base + SPM_SLEEP_TIMER_STA,
+						val, val & APMCU_SLEEP(cpu),
+						10, 100000);
+	/* off even if it never reached WFI: Linux does not know it */
+	if (mtk_cpu_power(cpu, false) && !ret)
+		ret = -EIO;
+	return ret;
 }
 
 static int mtk_cpu_wake(unsigned int cpu)

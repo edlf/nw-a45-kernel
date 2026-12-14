@@ -8,6 +8,7 @@
  * the firmware are those of the vendor kernel (mt_spm_sleep.c,
  * spm_go_to_sleep() with the CPU kept powered); only CPU0 may be online.
  */
+#include <linux/cpu_pm.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -17,6 +18,11 @@
 #include <linux/of_irq.h>
 #include <linux/suspend.h>
 #include <asm/barrier.h>
+#include <asm/cacheflush.h>
+#include <asm/cp15.h>
+#include <asm/suspend.h>
+
+#include "mediatek.h"
 
 #define SPM_POWERON_CONFIG_SET		0x000
 #define SPM_POWER_ON_VAL0		0x010
@@ -314,6 +320,76 @@ module_param(wake_secs, uint, 0644);
 static bool wdt_guard;
 module_param(wdt_guard, bool, 0644);
 
+/*
+ * Let the SPM power the CPU cluster down in sleep (the vendor's cpu_pdn),
+ * once the TEE client (mtee.c) is loaded: it supplies the last step, in
+ * which the TEE saves its own state and executes the WFI. CPU0 then wakes
+ * from reset, and the TEE brings it up and sends it to the mailbox
+ * address, cpu_resume.
+ *
+ * Through the TEE the connectivity subsystem's wake fires at once, WiFi
+ * up or down, so it is left out of the wake sources for these sleeps.
+ */
+#define MT8590_SHUTDOWN_MODE	3	/* the vendor's SHUTDOWN_MODE */
+
+static bool cpu_pdn = true;
+module_param(cpu_pdn, bool, 0644);
+
+/* debug: go through the TEE, but keep the CPU powered */
+static bool pdn_keep_power;
+module_param(pdn_keep_power, bool, 0644);
+
+static int (*cpu_dormant)(int mode);
+static int (*cpu_errata_wake)(int on);
+
+/* the TEE client (mtee.c) hands in its calls once the TEE is up */
+void mt8590_pm_set_tee(int (*dormant)(int mode), int (*errata_wake)(int on))
+{
+	WRITE_ONCE(cpu_errata_wake, errata_wake);
+	WRITE_ONCE(cpu_dormant, dormant);
+}
+EXPORT_SYMBOL_GPL(mt8590_pm_set_tee);
+
+/*
+ * After a cluster power-down, power the other core on and off once, as the
+ * vendor's cpu_check_dormant_abort() does for Cortex-A7 erratum 802022,
+ * with the TEE told to park it; without it CPU1 locks up later on.
+ */
+static int mt8590_errata_802022(void)
+{
+	int (*errata_wake)(int on) = READ_ONCE(cpu_errata_wake);
+	int ret;
+
+	if (errata_wake)
+		errata_wake(1);
+	ret = mtk_cpu_power_cycle(1);
+	if (errata_wake)
+		errata_wake(0);
+	return ret;
+}
+
+static int mt8590_cpu_pdn_finish(unsigned long arg)
+{
+	int (*dormant)(int mode) = (void *)arg;
+
+	mtk_smp_set_resume_addr(__pa_symbol(cpu_resume_arm));
+	/*
+	 * As the vendor's cpu_power_down(): stop allocating in the data
+	 * cache and flush it, but stay in coherency (ACTLR.SMP is shared
+	 * with the TEE, whose locks need it); the TEE takes it from here.
+	 */
+	set_cr(get_cr() & ~CR_C);
+	isb();
+	flush_cache_all();
+	asm volatile("clrex");
+	dormant(MT8590_SHUTDOWN_MODE);
+
+	/* the TEE returned: woken before the power went, so carry on */
+	set_cr(get_cr() | CR_C);
+	isb();
+	return 1;
+}
+
 static u32 spm_r(unsigned int reg)
 {
 	return readl(spm + reg);
@@ -413,13 +489,22 @@ static int mt8590_pm_enter(suspend_state_t state)
 {
 	u32 con0, con1, clk, r12, raw, cpu_wake, event, debug;
 	unsigned long flags;
-	bool uart_ack;
-	int i, ret = 0;
+	int (*dormant)(int mode);
+	bool uart_ack, pdn = false;
+	int i, ret = 0, pdn_ret = 0, errata_ret = 0;
 
 	/* the SPM sleeps only with CPU1 switched off (CPU hotplug) */
 	if ((spm_r(SPM_PWR_STATUS) | spm_r(SPM_PWR_STATUS_S)) & PWR_STA_CPU123) {
 		pr_err("mt8590-pm: CPU1 still powered\n");
 		return -EBUSY;
+	}
+
+	dormant = READ_ONCE(cpu_dormant);
+	if (cpu_pdn && dormant && !cpu_pm_enter()) {
+		if (!cpu_cluster_pm_enter())
+			pdn = true;
+		else
+			cpu_pm_exit();
 	}
 
 	spin_lock_irqsave(&spm_lock, flags);
@@ -474,16 +559,18 @@ static int mt8590_pm_enter(suspend_state_t state)
 		spm_w(SPM_PCM_CON1, (spm_r(SPM_PCM_CON1) | SPM_KEY) &
 		      ~CON1_PCM_TIMER_EN);
 	}
-	spm_w(SPM_SLEEP_WAKEUP_EVENT_MASK, ~WAKE_SRC_SUSPEND);
+	spm_w(SPM_SLEEP_WAKEUP_EVENT_MASK,
+	      ~(WAKE_SRC_SUSPEND & ~(pdn ? WAKE_SRC_CONN : 0)));
 	spm_w(SPM_SLEEP_ISR_MASK,
 	      (spm_r(SPM_SLEEP_ISR_MASK) & ISR_TWAM) | ISRM_PCM_IRQ_AUX);
 
 	lp_setting_before();
 
-	/* keep the CPU and INFRA/DDRPHY powered; lock the INFRA DCM */
+	/* keep INFRA/DDRPHY (and unless cpu_pdn, the CPU) powered */
 	clk = spm_r(SPM_CLK_CON) & ~(CC_DISABLE_DORM_PWR | CC_DISABLE_INFRA_PWR);
-	spm_w(SPM_CLK_CON, clk | CC_DISABLE_DORM_PWR | CC_DISABLE_INFRA_PWR |
-	      CC_LOCK_INFRA_DCM);
+	if (!pdn || pdn_keep_power)
+		clk |= CC_DISABLE_DORM_PWR;
+	spm_w(SPM_CLK_CON, clk | CC_DISABLE_INFRA_PWR | CC_LOCK_INFRA_DCM);
 	spm_w(SPM_PCM_MAS_PAUSE_MASK, 0xffffffff);
 	spm_w(SPM_PCM_PWR_IO_EN, PCM_PWRIO_EN_R0 | PCM_PWRIO_EN_R7);
 	spm_w(SPM_CLK_CON, spm_r(SPM_CLK_CON) | CC_SRCLKENA_MASK);
@@ -495,7 +582,14 @@ static int mt8590_pm_enter(suspend_state_t state)
 
 	wdt_sleep();
 	dsb();
-	wfi();
+	if (pdn) {
+		pdn_ret = cpu_suspend((unsigned long)dormant,
+				      mt8590_cpu_pdn_finish);
+		if (!pdn_ret)
+			errata_ret = mt8590_errata_802022();
+	} else {
+		wfi();
+	}
 	wdt_wake();
 
 	debug = spm_r(SPM_PCM_REG_DATA_INI);
@@ -518,11 +612,18 @@ static int mt8590_pm_enter(suspend_state_t state)
 	lp_setting_after();
 	spin_unlock_irqrestore(&spm_lock, flags);
 
+	if (pdn) {
+		cpu_cluster_pm_exit();
+		cpu_pm_exit();
+	}
+
 	if (!ret)
-		pr_info("mt8590-pm: woke: events 0x%x%s, cpu %u, raw 0x%x, pcm 0x%x%s%s\n",
+		pr_info("mt8590-pm: woke: events 0x%x%s, cpu %u, raw 0x%x, pcm 0x%x%s%s%s%s\n",
 			r12, r12 & BIT(0) ? " (timer)" : "", cpu_wake, raw,
 			event, debug ? ", PCM assert" : "",
-			uart_ack ? "" : ", no UART ack");
+			uart_ack ? "" : ", no UART ack",
+			!pdn ? "" : pdn_ret ? ", CPU stayed on" : ", CPU was off",
+			errata_ret ? ", erratum 802022 workaround failed" : "");
 
 	return ret;
 }
