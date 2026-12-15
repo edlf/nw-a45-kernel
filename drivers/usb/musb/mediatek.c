@@ -13,6 +13,8 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/power_supply.h>
+#include <linux/pm_runtime.h>
 #include <linux/usb/role.h>
 #include <linux/usb/usb_phy_generic.h>
 #include "musb_core.h"
@@ -50,6 +52,10 @@ struct mtk_glue {
 	struct clk_bulk_data clks[MTK_MUSB_CLKS_NUM];
 	enum usb_role role;
 	struct usb_role_switch *role_sw;
+	/* VBUS, from the charger (power-supplies): the controller sees no change */
+	struct notifier_block psy_nb;
+	struct work_struct vbus_work;
+	bool vbus, vbus_ref, phy_off;
 };
 
 static int mtk_musb_clks_get(struct mtk_glue *glue)
@@ -337,9 +343,9 @@ static int mtk_musb_exit(struct musb *musb)
 	struct mtk_glue *glue = dev_get_drvdata(dev->parent);
 
 	mtk_otg_switch_exit(glue);
-	phy_power_off(glue->phy);
+	if (!glue->phy_off)
+		phy_power_off(glue->phy);
 	phy_exit(glue->phy);
-	clk_bulk_disable_unprepare(MTK_MUSB_CLKS_NUM, glue->clks);
 
 	pm_runtime_put_sync(dev);
 	pm_runtime_disable(dev);
@@ -396,6 +402,71 @@ static const struct platform_device_info mtk_dev_info = {
 	.id = PLATFORM_DEVID_AUTO,
 	.dma_mask = DMA_BIT_MASK(32),
 };
+
+/*
+ * This MUSB raises no interrupt when VBUS goes: its session, which holds it
+ * runtime active, would outlast the cable, and with it the clocks. Take
+ * VBUS from the charger instead: while it is there hold the controller up
+ * and the gadget connected; once it goes disconnect the gadget, let go, and
+ * have MUSB look at its session again, so it can suspend.
+ */
+static void mtk_musb_vbus_work(struct work_struct *work)
+{
+	struct mtk_glue *glue = container_of(work, struct mtk_glue, vbus_work);
+	struct musb *musb = glue->musb;
+	union power_supply_propval online;
+	struct power_supply *psy;
+	int ret;
+
+	psy = power_supply_get_by_reference(dev_fwnode(glue->dev),
+					    "power-supplies");
+	if (IS_ERR_OR_NULL(psy))
+		return;
+	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &online);
+	power_supply_put(psy);
+	if (ret || !musb || !!online.intval == glue->vbus)
+		return;
+
+	glue->vbus = online.intval;
+	dev_dbg(glue->dev, "VBUS %s\n", glue->vbus ? "on" : "off");
+	/*
+	 * The PHY reports VBUS valid and no session end to the controller
+	 * while it is powered: power it off without VBUS, or the session
+	 * never ends
+	 */
+	if (glue->vbus) {
+		if (!glue->vbus_ref) {
+			pm_runtime_get_sync(musb->controller);
+			glue->vbus_ref = true;
+		}
+		if (glue->phy_off) {
+			phy_power_on(glue->phy);
+			glue->phy_off = false;
+		}
+		usb_udc_vbus_handler(&musb->g, true);
+	} else {
+		usb_udc_vbus_handler(&musb->g, false);
+		if (!glue->phy_off) {
+			phy_power_off(glue->phy);
+			glue->phy_off = true;
+		}
+		if (glue->vbus_ref) {
+			pm_runtime_put_autosuspend(musb->controller);
+			glue->vbus_ref = false;
+		}
+	}
+	schedule_delayed_work(&musb->irq_work, msecs_to_jiffies(100));
+}
+
+static int mtk_musb_psy_notifier(struct notifier_block *nb,
+				 unsigned long event, void *data)
+{
+	struct mtk_glue *glue = container_of(nb, struct mtk_glue, psy_nb);
+
+	if (event == PSY_EVENT_PROP_CHANGED)
+		schedule_work(&glue->vbus_work);
+	return NOTIFY_OK;
+}
 
 static int mtk_musb_probe(struct platform_device *pdev)
 {
@@ -468,11 +539,13 @@ static int mtk_musb_probe(struct platform_device *pdev)
 		goto err_unregister_usb_phy;
 	}
 
+	/*
+	 * The clocks follow the glue's runtime PM, and so the controller's:
+	 * MUSB lets it suspend when no session is up (no cable).
+	 */
 	platform_set_drvdata(pdev, glue);
 	pm_runtime_enable(dev);
-	pm_runtime_get_sync(dev);
-
-	ret = clk_bulk_prepare_enable(MTK_MUSB_CLKS_NUM, glue->clks);
+	ret = pm_runtime_resume_and_get(dev);
 	if (ret)
 		goto err_enable_clk;
 
@@ -492,12 +565,27 @@ static int mtk_musb_probe(struct platform_device *pdev)
 		goto err_device_register;
 	}
 
+	/*
+	 * Until the charger says otherwise, VBUS is there: the controller's
+	 * own session holds it up until then (it may also probe later)
+	 */
+	if (IS_ENABLED(CONFIG_USB_MUSB_GADGET) &&
+	    device_property_present(dev, "power-supplies")) {
+		glue->vbus = true;
+		INIT_WORK(&glue->vbus_work, mtk_musb_vbus_work);
+		glue->psy_nb.notifier_call = mtk_musb_psy_notifier;
+		if (power_supply_reg_notifier(&glue->psy_nb))
+			glue->psy_nb.notifier_call = NULL;
+		else
+			schedule_work(&glue->vbus_work);
+	}
+
+	pm_runtime_put(dev);
 	return 0;
 
 err_device_register:
-	clk_bulk_disable_unprepare(MTK_MUSB_CLKS_NUM, glue->clks);
-err_enable_clk:
 	pm_runtime_put_sync(dev);
+err_enable_clk:
 	pm_runtime_disable(dev);
 err_unregister_usb_phy:
 	usb_phy_generic_unregister(glue->usb_phy);
@@ -509,6 +597,12 @@ static void mtk_musb_remove(struct platform_device *pdev)
 	struct mtk_glue *glue = platform_get_drvdata(pdev);
 	struct platform_device *usb_phy = glue->usb_phy;
 
+	if (glue->psy_nb.notifier_call) {
+		power_supply_unreg_notifier(&glue->psy_nb);
+		cancel_work_sync(&glue->vbus_work);
+		if (glue->vbus_ref)
+			pm_runtime_put(glue->musb->controller);
+	}
 	platform_device_unregister(glue->musb_pdev);
 	usb_phy_generic_unregister(usb_phy);
 }
@@ -521,12 +615,32 @@ static const struct of_device_id mtk_musb_match[] = {
 MODULE_DEVICE_TABLE(of, mtk_musb_match);
 #endif
 
+static int mtk_musb_runtime_suspend(struct device *dev)
+{
+	struct mtk_glue *glue = dev_get_drvdata(dev);
+
+	clk_bulk_disable_unprepare(MTK_MUSB_CLKS_NUM, glue->clks);
+	return 0;
+}
+
+static int mtk_musb_runtime_resume(struct device *dev)
+{
+	struct mtk_glue *glue = dev_get_drvdata(dev);
+
+	return clk_bulk_prepare_enable(MTK_MUSB_CLKS_NUM, glue->clks);
+}
+
+static const struct dev_pm_ops mtk_musb_pm_ops = {
+	RUNTIME_PM_OPS(mtk_musb_runtime_suspend, mtk_musb_runtime_resume, NULL)
+};
+
 static struct platform_driver mtk_musb_driver = {
 	.probe = mtk_musb_probe,
 	.remove = mtk_musb_remove,
 	.driver = {
 		   .name = "musb-mtk",
 		   .of_match_table = of_match_ptr(mtk_musb_match),
+		   .pm = pm_ptr(&mtk_musb_pm_ops),
 	},
 };
 
