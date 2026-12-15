@@ -659,6 +659,7 @@
 #include "gl_wext.h"
 #include "gl_cfg80211.h"
 #include "precomp.h"
+#include <linux/hex.h>
 
 /*******************************************************************************
 *                              C O N S T A N T S
@@ -703,6 +704,11 @@ typedef struct _WLANDEV_INFO_T {
 
 MODULE_AUTHOR(NIC_AUTHOR);
 MODULE_DESCRIPTION(NIC_DESC);
+
+static char *mac;
+module_param(mac, charp, 0444);
+MODULE_PARM_DESC(mac, "MAC address (aa:bb:cc:dd:ee:ff); default: the NVRAM one, "
+    "else the factory Bluetooth address made locally administered");
 
 #if 0
     MODULE_LICENSE("MTK Propietary");
@@ -1182,6 +1188,51 @@ wlanSelectQueue(
 
 /*----------------------------------------------------------------------------*/
 /*!
+* \brief Choose the MAC address: the "mac" module parameter, else the one in
+*        the WIFI NVRAM record, else the factory Bluetooth address with the
+*        locally administered bit set (the A40 series has no WiFi address of
+*        its own: its WIFI record holds zeros). Without any of them the
+*        firmware path makes one up at every power-on, as before.
+*/
+/*----------------------------------------------------------------------------*/
+static void
+glSetMacAddress (
+    IN  P_GLUE_INFO_T   prGlueInfo,
+    IN OUT P_REG_INFO_T prRegInfo
+    )
+{
+    u8 addr[ETH_ALEN];
+    const char *src;
+
+    if (mac && *mac) {
+        if (!mac_pton(mac, addr) || !is_valid_ether_addr(addr)) {
+            pr_warn("wlan: ignoring bad mac=%s\n", mac);
+            goto nvram;
+        }
+        src = "module parameter";
+    } else {
+nvram:
+        if (prGlueInfo->fgNvramAvailable &&
+                is_valid_ether_addr(prRegInfo->aucMacAddr)) {
+            pr_info("wlan: MAC %pM from NVRAM\n", prRegInfo->aucMacAddr);
+            return;
+        }
+        if (!kalReadBtAddr(addr) || !is_valid_ether_addr(addr)) {
+            pr_info("wlan: no MAC in NVRAM, a random one is used\n");
+            return;
+        }
+        addr[0] |= 0x02;    /* locally administered */
+        src = "factory BT address";
+    }
+
+    ether_addr_copy(prGlueInfo->rMacAddrOverride, addr);
+    ether_addr_copy(prRegInfo->aucMacAddr, addr);
+    prGlueInfo->fgIsMacAddrOverride = TRUE;
+    pr_info("wlan: MAC %pM from %s\n", addr, src);
+}
+
+/*----------------------------------------------------------------------------*/
+/*!
 * \brief Load NVRAM data and translate it into REG_INFO_T
 *
 * \param[in]  prGlueInfo Pointer to struct GLUE_INFO_T
@@ -1213,7 +1264,7 @@ glLoadNvram (
         prGlueInfo->fgNvramAvailable = TRUE;
 
         // load MAC Address
-        for (i = 0 ; i < sizeof(PARAM_MAC_ADDR_LEN) ; i += sizeof(UINT_16)) {
+        for (i = 0 ; i < PARAM_MAC_ADDR_LEN ; i += sizeof(UINT_16)) {
             kalCfgDataRead16(prGlueInfo,
                     OFFSET_OF(WIFI_CFG_PARAM_STRUCT, aucMacAddress) + i,
                     (PUINT_16) (((PUINT_8)prRegInfo->aucMacAddr) + i));
@@ -1346,6 +1397,8 @@ glLoadNvram (
     else {
         prGlueInfo->fgNvramAvailable = FALSE;
     }
+
+    glSetMacAddress(prGlueInfo, prRegInfo);
 
     return;
 }

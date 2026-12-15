@@ -143,6 +143,7 @@ extern BOOLEAN fgIsUnderEarlierSuspend;
 */
 #define WIFI_NVRAM_FILE_NAME   "/data/nvram/APCFG/APRDEB/WIFI"
 #define WIFI_NVRAM_CUSTOM_NAME "/data/nvram/APCFG/APRDEB/WIFI_CUSTOM"
+#define BT_NVRAM_ADDR_NAME     "/data/nvram/APCFG/APRDEB/BT_Addr"
 
 
 /*******************************************************************************
@@ -622,6 +623,24 @@ kalCfgDataWrite16(
     else {
         return TRUE;
     }
+}
+
+/*----------------------------------------------------------------------------*/
+/*!
+* \brief Read the factory Bluetooth address (the first 6 bytes of the
+*        BT_Addr NVRAM record). Read only.
+*
+* \param[out] pucAddr 6-byte buffer
+* \return TRUE if 6 bytes were read
+*/
+/*----------------------------------------------------------------------------*/
+BOOLEAN
+kalReadBtAddr(
+    OUT PUINT_8         pucAddr
+    )
+{
+    return nvram_read(BT_NVRAM_ADDR_NAME, (char *)pucAddr, MAC_ADDR_LEN, 0)
+            == MAC_ADDR_LEN;
 }
 
 #if CFG_SUPPORT_ALPS_BOX
