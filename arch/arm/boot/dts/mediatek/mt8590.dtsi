@@ -512,6 +512,25 @@
 			};
 		};
 
+		/*
+		 * The Cortex-M4 that can play audio while the A7 cores are off:
+		 * its control registers, its code SRAM (the boot loader loads
+		 * the firmware), the SRAM it shares with the A7s and the AFE's
+		 * internal SRAM it plays from. Used by the AFE driver.
+		 */
+		cm4: cm4@11018000 {
+			compatible = "mediatek,mt8590-cm4";
+			reg = <0x11018000 0x1000>,
+			      <0x11300000 0x30000>,
+			      <0x11340000 0x20000>,
+			      <0x112a0000 0x20000>;
+			reg-names = "cmsys", "code", "share", "afe-sram";
+			clocks = <&topckgen CLK_TOP_CMSYS_SEL>, <&clk26m>,
+				 <&pericfg CLK_PERI_AP_DMA>;
+			clock-names = "cm4", "26m", "apdma";
+			status = "disabled";
+		};
+
 		audsys: clock-controller@11220000 {
 			compatible = "mediatek,mt2701-audsys", "syscon";
 			reg = <0x11220000 0x2000>;
