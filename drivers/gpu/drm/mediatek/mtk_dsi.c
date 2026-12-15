@@ -14,6 +14,7 @@
 #include <linux/platform_device.h>
 #include <linux/reset.h>
 #include <linux/units.h>
+#include <linux/pm_runtime.h>
 
 #include <video/mipi_display.h>
 #include <video/videomode.h>
@@ -716,6 +717,13 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 		goto err_refcount;
 	}
 
+	/* the engine's registers are in the display power domain */
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0) {
+		dev_err(dev, "Failed to power on: %d\n", ret);
+		goto err_refcount;
+	}
+
 	phy_power_on(dsi->phy);
 
 	ret = clk_prepare_enable(dsi->engine_clk);
@@ -756,6 +764,7 @@ err_disable_engine_clk:
 	clk_disable_unprepare(dsi->engine_clk);
 err_phy_power_off:
 	phy_power_off(dsi->phy);
+	pm_runtime_put(dev);
 err_refcount:
 	dsi->refcount--;
 	return ret;
@@ -791,6 +800,7 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
 	clk_disable_unprepare(dsi->digital_clk);
 
 	phy_power_off(dsi->phy);
+	pm_runtime_put(dsi->host.dev);
 
 	dsi->lanes_ready = false;
 }
@@ -1253,6 +1263,10 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 	init_waitqueue_head(&dsi->irq_wait_queue);
 
 	platform_set_drvdata(pdev, dsi);
+
+	ret = devm_pm_runtime_enable(dev);
+	if (ret)
+		return ret;
 
 	ret = mipi_dsi_host_register(&dsi->host);
 	if (ret < 0)

@@ -9,6 +9,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/soc/mediatek/mtk-cmdq.h>
+#include <linux/pm_runtime.h>
 
 #include "mtk_crtc.h"
 #include "mtk_ddp_comp.h"
@@ -119,6 +120,16 @@ static int mtk_disp_color_probe(struct platform_device *pdev)
 
 	priv->data = of_device_get_match_data(dev);
 	platform_set_drvdata(pdev, priv);
+
+	/*
+	 * No reference of its own: the registers are only touched while the
+	 * CRTC is on, and its first component holds the display power domain
+	 * on for as long. Enabled, the device no longer counts as in use and
+	 * the domain can power off with the screen.
+	 */
+	ret = devm_pm_runtime_enable(dev);
+	if (ret)
+		return ret;
 
 	ret = component_add(dev, &mtk_disp_color_component_ops);
 	if (ret)

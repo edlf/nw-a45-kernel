@@ -12,6 +12,7 @@
 #include <linux/soc/mediatek/mtk-mmsys.h>
 #include <linux/soc/mediatek/mtk-mutex.h>
 #include <linux/soc/mediatek/mtk-cmdq.h>
+#include <linux/pm_runtime.h>
 
 #define MTK_MUTEX_MAX_HANDLES			10
 
@@ -1126,6 +1127,16 @@ static int mtk_mutex_probe(struct platform_device *pdev)
 		dev_dbg(dev, "No mediatek,gce-client-reg!\n");
 
 	platform_set_drvdata(pdev, mtx);
+
+	/*
+	 * No reference of its own: the registers are only touched while the
+	 * CRTC is on, and its first component holds the display power domain
+	 * on for as long. Enabled, the device no longer counts as in use and
+	 * the domain can power off with the screen.
+	 */
+	ret = devm_pm_runtime_enable(dev);
+	if (ret)
+		return ret;
 
 	return 0;
 }
