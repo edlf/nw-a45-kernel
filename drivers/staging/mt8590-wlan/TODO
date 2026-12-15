@@ -1,10 +1,11 @@
 - Replace the vendor OS layer (gl_*) and its MTK-specific types with
   plain kernel code; drop the private wireless-extension ioctls.
 - P2P (WiFi Direct) and BT-over-WiFi are built as shipped, untested.
-- NVRAM/calibration: the stock system keeps none for the A40 series;
-  the driver runs on its defaults.
-- The MAC address is made up on every power-on (no NVRAM): take one from
-  the device tree or a module parameter.
+- NVRAM/calibration: the factory /data/nvram/APCFG/APRDEB/WIFI record of
+  the A40 series is MediaTek's template (TX power, no MAC address); the
+  driver reads it as the vendor stack did. The MAC comes from the "mac"
+  module parameter, else the factory BT_Addr record with the locally
+  administered bit set; the device tree could carry one instead.
 - The host interface and DMA channel addresses are fixed in the driver;
   probe only checks that the device tree agrees.
 - Firmware asserts and chip reset through WMT are not wired up.
