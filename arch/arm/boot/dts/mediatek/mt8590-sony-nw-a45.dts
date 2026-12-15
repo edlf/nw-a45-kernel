@@ -365,6 +365,8 @@
 		reg = <0x48>;
 		interrupts-extended = <&pio 5 IRQ_TYPE_EDGE_FALLING>; /* EINT5 = GPIO27 */
 		reset-gpios = <&pio 239 GPIO_ACTIVE_LOW>;
+		vcca-supply = <&mt6323_vcamaf_reg>;
+		vccd-supply = <&mt6323_vcamio_reg>;
 		/* the sensor is mounted rotated by 180 degrees to the panel */
 		touchscreen-inverted-x;
 		touchscreen-inverted-y;
@@ -684,6 +686,44 @@
 				regulator-min-microvolt = <1800000>;
 				regulator-max-microvolt = <1800000>;
 				regulator-enable-ramp-delay = <216>;
+			};
+
+			/*
+			 * The touch controller's supplies: two of the camera
+			 * rails, which the boot loader leaves on and Sony's
+			 * kernel never touched. Switched off with it.
+			 */
+			mt6323_vcamaf_reg: ldo_vcamaf {
+				regulator-name = "vcamaf";
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+			};
+
+			mt6323_vcamio_reg: ldo_vcamio {
+				regulator-name = "vcamio";
+			};
+
+			/*
+			 * Left on by the boot loader and used by nothing on this
+			 * board (no camera): described so that it is switched off
+			 * as unused.
+			 */
+			ldo_vcamd {
+				regulator-name = "vcamd";
+			};
+
+			/*
+			 * The microSD card does not come up without it (Sony keeps
+			 * it on even in sleep: KEEP_VMC_ON_AT_WARM_SLEEP). The PMIC
+			 * keeps a rail's state across a restart, so it is switched
+			 * on here rather than trusted to the boot loader.
+			 */
+			ldo_vmc {
+				regulator-name = "vmc";
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-always-on;
+				regulator-boot-on;
 			};
 		};
 	};
