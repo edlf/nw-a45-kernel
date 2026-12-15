@@ -27,6 +27,7 @@
 #include <linux/crc16.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
+#include <linux/hex.h>
 #include <linux/soc/mediatek/mt8590-consys.h>
 #include <linux/io.h>
 #include <linux/mfd/syscon.h>
@@ -1171,6 +1172,37 @@ static int mtkstp_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr)
 	return 0;
 }
 
+/*
+ * The ROM's address is the same on every unit. The unit's own one is in the
+ * vendor NVRAM on the user data partition, which only userspace reaches: it
+ * hands it over here, and every power-on programs it.
+ */
+static char *bdaddr;
+module_param(bdaddr, charp, 0644);
+MODULE_PARM_DESC(bdaddr, "Public address (aa:bb:cc:dd:ee:ff), set at every power-on");
+
+static int mtkstp_setup(struct hci_dev *hdev)
+{
+	char *str = READ_ONCE(bdaddr);
+	u8 mac[ETH_ALEN];
+	bdaddr_t ba;
+	int err;
+
+	if (!str || !*str)
+		return 0;
+	if (!mac_pton(str, mac)) {
+		bt_dev_warn(hdev, "ignoring bad bdaddr=%s", str);
+		return 0;
+	}
+	baswap(&ba, (bdaddr_t *)mac);	/* written MSB first, sent LSB first */
+
+	err = mtkstp_set_bdaddr(hdev, &ba);
+	if (err)
+		bt_dev_err(hdev, "setting address %pMR failed (%d)", &ba, err);
+	/* Not fatal: the controller still works on its ROM address. */
+	return 0;
+}
+
 /* --- probe ------------------------------------------------------------------ */
 
 static int mtkstp_probe(struct serdev_device *serdev)
@@ -1249,6 +1281,7 @@ static int mtkstp_probe(struct serdev_device *serdev)
 	hdev->flush = mtkstp_flush;
 	hdev->send = mtkstp_send_frame;
 	hdev->set_bdaddr = mtkstp_set_bdaddr;
+	hdev->setup = mtkstp_setup;
 
 	/*
 	 * Only with an address to take: without one the controller would
