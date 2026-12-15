@@ -104,6 +104,7 @@ struct bq24262 {
 	bool timed_out;
 	unsigned long charge_start;	/* jiffies, 0 when not charging */
 	bool inhibit;
+	bool user_inhibit;	/* charge_behaviour = inhibit-charge */
 };
 
 static bool bq24262_input_present(struct bq24262 *bq)
@@ -249,7 +250,8 @@ static void bq24262_update(struct bq24262 *bq)
 	else if (bq->vbat_uv < BQ24262_VINDPM_LO_UV)
 		vindpm = 0;
 
-	inhibit = bq->timed_out || bq->temp != BQ24262_TEMP_OK;
+	inhibit = bq->timed_out || bq->temp != BQ24262_TEMP_OK ||
+		  bq->user_inhibit;
 	if (inhibit != bq->inhibit)
 		dev_info(bq->dev, "charging %s\n",
 			 inhibit ? "stopped" : "allowed");
@@ -290,6 +292,9 @@ static int bq24262_status(struct bq24262 *bq)
 {
 	if (!bq->online)
 		return POWER_SUPPLY_STATUS_DISCHARGING;
+	/* held off (CE): the chip's status catches up a poll later */
+	if (bq->inhibit)
+		return POWER_SUPPLY_STATUS_NOT_CHARGING;
 	switch (bq->stat) {
 	case BQ24262_STAT_CHARGING:
 		return POWER_SUPPLY_STATUS_CHARGING;
@@ -400,6 +405,7 @@ static const enum power_supply_property bq24262_battery_props[] = {
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
 	POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT,
 	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 };
 
 static int bq24262_battery_get(struct power_supply *psy,
@@ -441,6 +447,11 @@ static int bq24262_battery_get(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
 		val->intval = bq->end_threshold;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		val->intval = bq->user_inhibit ?
+			POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE :
+			POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
 		val->intval = bq->info->charge_term_current_ua;
@@ -515,16 +526,34 @@ static int bq24262_battery_set(struct power_supply *psy,
 {
 	struct bq24262 *bq = power_supply_get_drvdata(psy);
 
-	if (psp != POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD)
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		return bq24262_set_limit(bq, val->intval);
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		/*
+		 * Inhibit holds the charge off (CE) while the input keeps
+		 * supplying the system: for a USB DAC that should not draw
+		 * charge current off the cable it plays from.
+		 */
+		if (val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO &&
+		    val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
+			return -EINVAL;
+		mutex_lock(&bq->lock);
+		bq->user_inhibit = val->intval ==
+			POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
+		mutex_unlock(&bq->lock);
+		mod_delayed_work(system_wq, &bq->work, 0);
+		return 0;
+	default:
 		return -EINVAL;
-
-	return bq24262_set_limit(bq, val->intval);
+	}
 }
 
 static int bq24262_battery_writeable(struct power_supply *psy,
 				     enum power_supply_property psp)
 {
-	return psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD;
+	return psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD ||
+	       psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR;
 }
 
 static const struct power_supply_desc bq24262_charger_desc = {
@@ -543,6 +572,8 @@ static const struct power_supply_desc bq24262_battery_desc = {
 	.get_property = bq24262_battery_get,
 	.set_property = bq24262_battery_set,
 	.property_is_writeable = bq24262_battery_writeable,
+	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
+			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
 };
 
 /* Register values for the battery's limits, rounded down to safe steps */
