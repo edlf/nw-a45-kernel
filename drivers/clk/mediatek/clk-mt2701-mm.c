@@ -5,7 +5,10 @@
  */
 
 #include <linux/clk-provider.h>
+#include <linux/mfd/syscon.h>
 #include <linux/platform_device.h>
+#include <linux/pm_domain.h>
+#include <linux/regmap.h>
 
 #include "clk-mtk.h"
 #include "clk-gate.h"
@@ -82,6 +85,63 @@ static const struct mtk_clk_desc mm_desc = {
 	.num_clks = ARRAY_SIZE(mm_clks),
 };
 
+/*
+ * The gates live in MMSYS, inside the display power domain, and go back to
+ * "gated" whenever it powers off. A gate a driver holds is set again by that
+ * driver's resume; the critical ones above are held by nobody, so nothing
+ * would, and the display mutex then never starts a frame (vblank timeouts
+ * after the first suspend). Ungate them again each time the domain is back.
+ */
+#define MM_CRITICAL_GATES	(BIT(0) | BIT(1) | BIT(3))
+
+struct clk_mt2701_mm {
+	struct notifier_block nb;
+	struct regmap *regmap;
+};
+
+static int clk_mt2701_mm_power_notifier(struct notifier_block *nb,
+					unsigned long action, void *data)
+{
+	struct clk_mt2701_mm *mm = container_of(nb, struct clk_mt2701_mm, nb);
+
+	if (action == GENPD_NOTIFY_ON)
+		regmap_write(mm->regmap, disp0_cg_regs.clr_ofs,
+			     MM_CRITICAL_GATES);
+	return NOTIFY_OK;
+}
+
+static void clk_mt2701_mm_remove_notifier(void *mmsys)
+{
+	dev_pm_genpd_remove_notifier(mmsys);
+}
+
+static int clk_mt2701_mm_probe(struct platform_device *pdev)
+{
+	struct device *mmsys = pdev->dev.parent;
+	struct clk_mt2701_mm *mm;
+	int ret;
+
+	ret = mtk_clk_pdev_probe(pdev);
+	if (ret)
+		return ret;
+
+	mm = devm_kzalloc(&pdev->dev, sizeof(*mm), GFP_KERNEL);
+	if (!mm)
+		return 0;
+	mm->regmap = device_node_to_regmap(mmsys->of_node);
+	if (IS_ERR(mm->regmap))
+		return 0;
+	mm->nb.notifier_call = clk_mt2701_mm_power_notifier;
+	ret = dev_pm_genpd_add_notifier(mmsys, &mm->nb);
+	if (ret) {
+		dev_warn(&pdev->dev,
+			 "critical gates not restored after power-off: %d\n", ret);
+		return 0;
+	}
+	return devm_add_action_or_reset(&pdev->dev,
+					clk_mt2701_mm_remove_notifier, mmsys);
+}
+
 static const struct platform_device_id clk_mt2701_mm_id_table[] = {
 	{ .name = "clk-mt2701-mm", .driver_data = (kernel_ulong_t)&mm_desc },
 	{ /* sentinel */ }
@@ -89,7 +149,7 @@ static const struct platform_device_id clk_mt2701_mm_id_table[] = {
 MODULE_DEVICE_TABLE(platform, clk_mt2701_mm_id_table);
 
 static struct platform_driver clk_mt2701_mm_drv = {
-	.probe = mtk_clk_pdev_probe,
+	.probe = clk_mt2701_mm_probe,
 	.remove = mtk_clk_pdev_remove,
 	.driver = {
 		.name = "clk-mt2701-mm",
