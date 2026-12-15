@@ -587,7 +587,7 @@
 		wake-gpios = <&pio 200 GPIO_ACTIVE_HIGH>;
 	};
 
-	charger@6b {
+	charger: charger@6b {
 		compatible = "ti,bq24262";
 		reg = <0x6b>;
 		monitored-battery = <&battery>;
@@ -739,6 +739,8 @@
 /* Device only: VBUS/ID detection is the PMIC's and has no driver yet */
 &usb0 {
 	dr_mode = "peripheral";
+	/* VBUS: the controller sees no unplug */
+	power-supplies = <&charger>;
 	status = "okay";
 };
 
