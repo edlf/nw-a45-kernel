@@ -14,6 +14,7 @@
 #include <linux/platform_device.h>
 #include <linux/pwm.h>
 #include <linux/slab.h>
+#include <linux/pm_runtime.h>
 
 #define DISP_PWM_EN		0x00
 
@@ -77,21 +78,44 @@ static int mtk_disp_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 	if (state->polarity != PWM_POLARITY_NORMAL)
 		return -EINVAL;
 
+	/*
+	 * Disabled, the unit drives its output low: a duty cycle of 0 is the
+	 * same output. pwm-backlight asks for exactly that
+	 * at brightness 0 (it cannot know a disabled PWM is low), and treated
+	 * as off it lets the display power domain go down with the screen.
+	 */
+	if (state->enabled && !state->duty_cycle) {
+		if (!mdp->enabled)
+			return 0;
+		state = &(struct pwm_state){ .polarity = state->polarity };
+	}
+
 	if (!state->enabled && mdp->enabled) {
 		mtk_disp_pwm_update_bits(mdp, DISP_PWM_EN,
 					 mdp->data->enable_mask, 0x0);
 		clk_disable_unprepare(mdp->clk_mm);
 		clk_disable_unprepare(mdp->clk_main);
+		pm_runtime_put(pwmchip_parent(chip));
 
 		mdp->enabled = false;
 		return 0;
 	}
 
+	/* already off: not a reason to switch it on */
+	if (!state->enabled)
+		return 0;
+
 	if (!mdp->enabled) {
+		/* held while enabled: the registers are in a power domain */
+		err = pm_runtime_resume_and_get(pwmchip_parent(chip));
+		if (err < 0)
+			return err;
+
 		err = clk_prepare_enable(mdp->clk_main);
 		if (err < 0) {
 			dev_err(pwmchip_parent(chip), "Can't enable mdp->clk_main: %pe\n",
 				ERR_PTR(err));
+			pm_runtime_put(pwmchip_parent(chip));
 			return err;
 		}
 
@@ -100,6 +124,7 @@ static int mtk_disp_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 			dev_err(pwmchip_parent(chip), "Can't enable mdp->clk_mm: %pe\n",
 				ERR_PTR(err));
 			clk_disable_unprepare(mdp->clk_main);
+			pm_runtime_put(pwmchip_parent(chip));
 			return err;
 		}
 	}
@@ -121,6 +146,7 @@ static int mtk_disp_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 		if (!mdp->enabled) {
 			clk_disable_unprepare(mdp->clk_mm);
 			clk_disable_unprepare(mdp->clk_main);
+			pm_runtime_put(pwmchip_parent(chip));
 		}
 		return -EINVAL;
 	}
@@ -178,9 +204,14 @@ static int mtk_disp_pwm_get_state(struct pwm_chip *chip,
 	u32 clk_div, pwm_en, con0, con1;
 	int err;
 
+	err = pm_runtime_resume_and_get(pwmchip_parent(chip));
+	if (err < 0)
+		return err;
+
 	err = clk_prepare_enable(mdp->clk_main);
 	if (err < 0) {
 		dev_err(pwmchip_parent(chip), "Can't enable mdp->clk_main: %pe\n", ERR_PTR(err));
+		pm_runtime_put(pwmchip_parent(chip));
 		return err;
 	}
 
@@ -188,6 +219,7 @@ static int mtk_disp_pwm_get_state(struct pwm_chip *chip,
 	if (err < 0) {
 		dev_err(pwmchip_parent(chip), "Can't enable mdp->clk_mm: %pe\n", ERR_PTR(err));
 		clk_disable_unprepare(mdp->clk_main);
+		pm_runtime_put(pwmchip_parent(chip));
 		return err;
 	}
 
@@ -219,6 +251,7 @@ static int mtk_disp_pwm_get_state(struct pwm_chip *chip,
 	state->polarity = PWM_POLARITY_NORMAL;
 	clk_disable_unprepare(mdp->clk_mm);
 	clk_disable_unprepare(mdp->clk_main);
+	pm_runtime_put(pwmchip_parent(chip));
 
 	return 0;
 }
@@ -256,6 +289,10 @@ static int mtk_disp_pwm_probe(struct platform_device *pdev)
 				     "Failed to get mm clock\n");
 
 	chip->ops = &mtk_disp_pwm_ops;
+
+	ret = devm_pm_runtime_enable(&pdev->dev);
+	if (ret)
+		return ret;
 
 	ret = devm_pwmchip_add(&pdev->dev, chip);
 	if (ret < 0)
