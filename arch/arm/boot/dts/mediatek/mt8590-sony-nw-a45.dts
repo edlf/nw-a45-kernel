@@ -389,10 +389,11 @@
 	#size-cells = <0>;
 	status = "okay";
 
-	/* the boot loader drives LCM_RST_B (an MMSYS register): no GPIO */
+	/* the reset line is LCM_RST_B, an MMSYS register (reset 32), no GPIO */
 	panel@0 {
 		compatible = "sony,nw-a45-panel", "himax,hx8379c";
 		reg = <0>;
+		resets = <&mmsys 32>;
 		backlight = <&backlight>;
 
 		port {
