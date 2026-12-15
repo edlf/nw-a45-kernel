@@ -26,6 +26,14 @@ properties:
     description:
       Voltage above or equal to which all the keys are considered up.
 
+  interrupts:
+    maxItems: 1
+    description:
+      A line that signals the start of a press on the ladder. With it the
+      ladder is read from the interrupt until all keys are up, at
+      poll-interval, instead of polled all the time. Several ladders may
+      share it.
+
   poll-interval: true
   autorepeat: true
 
