@@ -453,13 +453,15 @@
 	/*
 	 * Side buttons: two resistor ladders on SoC AUXADC channels 0 and 1,
 	 * which idle at the 1.5 V full scale. Voltages measured on the player.
+	 * Polled ten times a second each: a press lasts longer than that, and
+	 * every poll is a wake-up that playback with the screen off pays for.
 	 */
 	keys-playback {
 		compatible = "adc-keys";
 		io-channels = <&auxadc 0>;
 		io-channel-names = "buttons";
 		keyup-threshold-microvolt = <1500000>;
-		poll-interval = <50>;
+		poll-interval = <100>;
 
 		button-play {
 			label = "play";
@@ -521,7 +523,7 @@
 		io-channels = <&auxadc 1>;
 		io-channel-names = "buttons";
 		keyup-threshold-microvolt = <1500000>;
-		poll-interval = <50>;
+		poll-interval = <100>;
 
 		button-volume-down {
 			label = "volume down";
