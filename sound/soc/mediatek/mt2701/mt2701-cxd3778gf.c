@@ -15,6 +15,14 @@ SND_SOC_DAILINK_DEFS(playback,
 	DAILINK_COMP_ARRAY(COMP_DUMMY()),
 	DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
+/*
+ * The CM4's low-power playback: no platform on purpose, the LP DAI's own
+ * component has the PCM ops (the AFE's would take DL1 over from the CM4).
+ */
+SND_SOC_DAILINK_DEFS(lowpower,
+	DAILINK_COMP_ARRAY(COMP_CPU("LP")),
+	DAILINK_COMP_ARRAY(COMP_DUMMY()));
+
 SND_SOC_DAILINK_DEFS(codec,
 	DAILINK_COMP_ARRAY(COMP_CPU("I2S0")),
 	DAILINK_COMP_ARRAY(COMP_CODEC(NULL, "cxd3778gf-hifi")),
@@ -40,6 +48,22 @@ static struct snd_soc_dai_link mt2701_cxd3778gf_dai_links[] = {
 			   SND_SOC_DAIFMT_CBP_CFP,
 		SND_SOC_DAILINK_REG(codec),
 	},
+	/* FE, last: dropped where the board has no CM4 */
+	{
+		.name = "cxd3778gf-lowpower",
+		.stream_name = "cxd3778gf-lowpower",
+		.trigger = { SND_SOC_DPCM_TRIGGER_POST,
+			     SND_SOC_DPCM_TRIGGER_POST },
+		.dynamic = 1,
+		.playback_only = 1,
+		SND_SOC_DAILINK_REG(lowpower),
+	},
+};
+
+/* the CM4 plays on DL1's inputs to the interconnect */
+static const struct snd_soc_dapm_route mt2701_cxd3778gf_lp_routes[] = {
+	{ "I12", NULL, "LP" },
+	{ "I13", NULL, "LP" },
 };
 
 /*
@@ -112,6 +136,13 @@ static int mt2701_cxd3778gf_machine_probe(struct platform_device *pdev)
 			dai_link->platforms->of_node = platform_node;
 		if (dai_link->num_codecs && !dai_link->codecs->name)
 			dai_link->codecs->of_node = codec_node;
+	}
+
+	if (of_property_present(platform_node, "mediatek,cm4")) {
+		card->dapm_routes = mt2701_cxd3778gf_lp_routes;
+		card->num_dapm_routes = ARRAY_SIZE(mt2701_cxd3778gf_lp_routes);
+	} else {
+		card->num_links = ARRAY_SIZE(mt2701_cxd3778gf_dai_links) - 1;
 	}
 
 	card->dev = dev;
