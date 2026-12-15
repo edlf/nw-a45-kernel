@@ -1056,8 +1056,7 @@ static const struct scp_soc_data mt8590_data = {
 	},
 	.bus_prot_reg_update = true,
 	.keep_boot_state = true,
-	.always_on = BIT(MT2701_POWER_DOMAIN_IFR_MSC) |
-		     BIT(MT2701_POWER_DOMAIN_DISP),
+	.always_on = BIT(MT2701_POWER_DOMAIN_IFR_MSC),
 };
 
 static const struct scp_soc_data mt2712_data = {
