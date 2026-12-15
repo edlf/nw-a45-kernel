@@ -23,6 +23,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/math64.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
@@ -112,6 +113,9 @@ struct mt8590_lp {
 	u32 base;
 	u32 hw_offset;
 	bool running;
+	/* how far the CM4 has copied into the AFE SRAM since the start */
+	u32 buf_bytes, copy_last;
+	u64 copy_total;
 };
 
 static u32 lp_rd(struct mt8590_lp *lp, u32 ofs)
@@ -204,6 +208,20 @@ bool mt8590_lp_busy(struct mtk_base_afe *afe)
 	return priv->lp && priv->lp->substream;
 }
 
+/* DL1's end, where the CM4 plays from: the AFE SRAM */
+#define LP_AFE_DL1_END		0x1248
+
+/* with lp->lock: count what the CM4 copied since the last look */
+static void lp_track_copy(struct mt8590_lp *lp, u32 offset)
+{
+	if (offset >= lp->buf_bytes)
+		return;
+	lp->copy_total += offset >= lp->copy_last ?
+			  offset - lp->copy_last :
+			  offset + lp->buf_bytes - lp->copy_last;
+	lp->copy_last = offset;
+}
+
 static irqreturn_t mt8590_lp_afe_isr(int irq, void *dev)
 {
 	struct mt8590_lp *lp = dev;
@@ -219,6 +237,7 @@ static irqreturn_t mt8590_lp_afe_isr(int irq, void *dev)
 	spin_lock(&lp->lock);
 	if (lp->running) {
 		offset = lp_rd(lp, LP_BUF_HW_POINTER) - lp->base;
+		lp_track_copy(lp, offset);
 		if (offset != lp->hw_offset) {
 			lp->hw_offset = offset;
 			substream = lp->substream;
@@ -374,6 +393,7 @@ static int mt8590_lp_prepare(struct snd_soc_component *component,
 		lp_wr(lp, ofs, 0);
 	lp->base = runtime->dma_addr;
 	lp->hw_offset = 0;
+	lp->buf_bytes = frames_to_bytes(runtime, runtime->buffer_size);
 	lp_wr(lp, LP_BUF_BASE, runtime->dma_addr);
 	lp_wr(lp, LP_BUF_HW_POINTER, runtime->dma_addr);
 	lp_wr(lp, LP_BUF_SIZE, frames_to_bytes(runtime, runtime->buffer_size));
@@ -414,6 +434,8 @@ static int mt8590_lp_trigger(struct snd_soc_component *component,
 			return ret;
 		}
 		spin_lock_irqsave(&lp->lock, flags);
+		lp->copy_total = 0;
+		lp->copy_last = 0;
 		lp->running = true;
 		spin_unlock_irqrestore(&lp->lock, flags);
 		/* from now on the A7s may go off while it plays */
@@ -442,8 +464,53 @@ static snd_pcm_uframes_t mt8590_lp_pointer(struct snd_soc_component *component,
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	snd_pcm_uframes_t frames;
 
-	frames = bytes_to_frames(runtime, lp_rd(lp, LP_BUF_HW_POINTER) - lp->base);
+	unsigned long flags;
+	u32 offset;
+
+	offset = lp_rd(lp, LP_BUF_HW_POINTER) - lp->base;
+	spin_lock_irqsave(&lp->lock, flags);
+	if (lp->running)
+		lp_track_copy(lp, offset);
+	spin_unlock_irqrestore(&lp->lock, flags);
+
+	frames = bytes_to_frames(runtime, offset);
 	return frames < runtime->buffer_size ? frames : 0;
+}
+
+/*
+ * The pointer is where the CM4 has copied to, and it copies into the AFE
+ * SRAM up to some 0.7 s ahead of what DL1 plays. Report that as the delay,
+ * so that what snd_pcm_delay() says is what is still to be heard. (The
+ * pointer itself stays at the copy: a rewind below it would leave the CM4
+ * behind the application.) The CM4 writes the SRAM as a ring from its
+ * start, so its write position is the total copied, modulo the ring.
+ */
+static snd_pcm_sframes_t mt8590_lp_delay(struct snd_soc_component *component,
+					 struct snd_pcm_substream *substream)
+{
+	struct mt8590_lp *lp = lp_of(component);
+	struct regmap *regmap = lp->afe->regmap;
+	unsigned long flags;
+	u32 base, end, cur, len, wr;
+	bool running;
+	u64 total;
+
+	spin_lock_irqsave(&lp->lock, flags);
+	running = lp->running;
+	total = lp->copy_total;
+	spin_unlock_irqrestore(&lp->lock, flags);
+	if (!running)
+		return 0;
+
+	regmap_read(regmap, AFE_DL1_BASE, &base);
+	regmap_read(regmap, LP_AFE_DL1_END, &end);
+	regmap_read(regmap, AFE_DL1_CUR, &cur);
+	if (end <= base || cur < base || cur > end)
+		return 0;
+	len = end - base + 1;
+	div_u64_rem(total, len, &wr);
+	return bytes_to_frames(substream->runtime,
+			       (wr + len - (cur - base)) % len);
 }
 
 static int mt8590_lp_ack(struct snd_soc_component *component,
@@ -482,6 +549,7 @@ static const struct snd_soc_component_driver mt8590_lp_component = {
 	.prepare = mt8590_lp_prepare,
 	.trigger = mt8590_lp_trigger,
 	.pointer = mt8590_lp_pointer,
+	.delay = mt8590_lp_delay,
 	.ack = mt8590_lp_ack,
 	.pcm_new = mt8590_lp_construct,
 };
