@@ -9,6 +9,7 @@
  * spm_go_to_sleep() with the CPU kept powered); only CPU0 may be online.
  */
 #include <linux/cpu_pm.h>
+#include <linux/cpuidle.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -19,6 +20,7 @@
 #include <linux/suspend.h>
 #include <asm/barrier.h>
 #include <asm/cacheflush.h>
+#include <asm/cpuidle.h>
 #include <asm/cp15.h>
 #include <asm/suspend.h>
 
@@ -304,6 +306,46 @@ static void mt8590_dcm_init(void)
 	dcm_rmw(pericfg + PERI_DCMDBC, 0x7f, BIT(7));
 	dcm_rmw(pericfg + PERI_DCMFSEL, 0x1f0f07, 0);
 }
+
+/*
+ * Slow idle, as the vendor's mt_idle.c: with one CPU online its WFI runs
+ * with bus DCM on, which lets the bus clock drop while nothing uses it.
+ * With both CPUs up it is a plain WFI (the vendor only allows it with one).
+ */
+#define DCM_CFG			0x004	/* in TOPCKGEN */
+#define  DCM_CFG_BUS_DCM	BIT(7)
+#define  DCM_CFG_FSEL		0xf
+
+static int mt8590_slow_idle_enter(struct cpuidle_device *dev,
+				  struct cpuidle_driver *drv, int index)
+{
+	if (num_online_cpus() > 1) {
+		cpu_do_idle();
+		return 0;
+	}
+
+	writel(DCM_CFG_BUS_DCM | DCM_CFG_FSEL, topck + DCM_CFG);
+	cpu_do_idle();
+	writel(readl(topck + DCM_CFG) & ~DCM_CFG_BUS_DCM, topck + DCM_CFG);
+
+	return index;
+}
+
+static struct cpuidle_driver mt8590_idle_driver = {
+	.name = "mt8590_idle",
+	.owner = THIS_MODULE,
+	.states = {
+		ARM_CPUIDLE_WFI_STATE,
+		{
+			.enter = mt8590_slow_idle_enter,
+			.exit_latency = 10,
+			.target_residency = 100,
+			.name = "slidle",
+			.desc = "WFI with bus DCM",
+		},
+	},
+	.state_count = 2,
+};
 static u32 mux_cfg[ARRAY_SIZE(sleep_mux_gates)];
 static bool univpll_was_on;
 
@@ -713,6 +755,9 @@ static int __init mt8590_pm_init(void)
 	if (dcm && infracfg && pericfg && mcusys) {
 		mt8590_dcm_init();
 		pr_info("mt8590-pm: DCM on\n");
+		if (IS_ENABLED(CONFIG_CPU_IDLE) && topck &&
+		    cpuidle_register(&mt8590_idle_driver, NULL))
+			pr_warn("mt8590-pm: no slow idle\n");
 	}
 	spm_init();
 	ret = request_irq(irq, spm_irq, IRQF_NO_SUSPEND, "mt8590-spm", NULL);
