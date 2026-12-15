@@ -12,6 +12,13 @@
  * A charge limit (charge_control_end_threshold, 50-100 %) lowers the charge
  * voltage to the battery's resting voltage at that capacity: the chip then
  * charges up to it, terminates and recharges on its own, with no cycling.
+ *
+ * There is no gauge or current sense: capacity comes from the voltage alone,
+ * which sags under load (some 40 mV with both cores busy, which the flat
+ * middle of the table reads as 15 % or more). So capacity is worked out at
+ * each poll from the highest voltage of the last minute (the least loaded),
+ * and on battery it only goes down; on the charger it only goes up, at most
+ * 1 % a minute, as the charge current lifts the voltage too.
  */
 
 #include <linux/bitfield.h>
@@ -55,6 +62,11 @@
 #define  BQ24262_TS_FAULT_HOT_COLD	1
 
 #define BQ24262_POLL			(10 * HZ)
+#define BQ24262_VBAT_SAMPLES		4
+#define BQ24262_VBAT_WINDOW		6	/* polls: one minute */
+/* the voltage a light load takes off the battery, as Sony's driver allowed */
+#define BQ24262_LOAD_DROP_UV		20000
+#define BQ24262_CAP_RISE_TIME		(60 * HZ)
 #define BQ24262_CHARGE_TIME_MAX		(9 * 3600 * HZ)
 
 /*
@@ -105,6 +117,10 @@ struct bq24262 {
 	unsigned long charge_start;	/* jiffies, 0 when not charging */
 	bool inhibit;
 	bool user_inhibit;	/* charge_behaviour = inhibit-charge */
+	int capacity;		/* %, -1 before the first reading */
+	unsigned long cap_rise;	/* jiffies of the last rise */
+	int vwin[BQ24262_VBAT_WINDOW];
+	unsigned int vwin_len, vwin_pos;
 };
 
 static bool bq24262_input_present(struct bq24262 *bq)
@@ -123,12 +139,15 @@ static bool bq24262_input_present(struct bq24262 *bq)
 
 static int bq24262_read_vbat(struct bq24262 *bq)
 {
-	int mv, ret;
+	int i, mv, ret, sum = 0;
 
-	ret = iio_read_channel_processed(bq->vbat_chan, &mv);
-	if (ret < 0)
-		return ret;
-	bq->vbat_uv = mv * 1000;
+	for (i = 0; i < BQ24262_VBAT_SAMPLES; i++) {
+		ret = iio_read_channel_processed(bq->vbat_chan, &mv);
+		if (ret < 0)
+			return ret;
+		sum += mv;
+	}
+	bq->vbat_uv = sum * 1000 / BQ24262_VBAT_SAMPLES;
 
 	return 0;
 }
@@ -202,6 +221,59 @@ static bool bq24262_needs_config(struct bq24262 *bq)
 	       (ctrl & ~BQ24262_RESET) != bq24262_control(bq);
 }
 
+static int bq24262_ocv_capacity(struct bq24262 *bq, int uv)
+{
+	int cap;
+
+	cap = power_supply_batinfo_ocv2cap(bq->info, uv, 20);
+	if (cap < 0)
+		return cap;
+
+	/* 100 % only once the charger says so */
+	return min(cap, 99);
+}
+
+/* Called at each poll with a fresh bq->vbat_uv, under lock */
+static void bq24262_update_capacity(struct bq24262 *bq)
+{
+	int i, uv = 0, cap;
+
+	bq->vwin[bq->vwin_pos] = bq->vbat_uv;
+	bq->vwin_pos = (bq->vwin_pos + 1) % BQ24262_VBAT_WINDOW;
+	if (bq->vwin_len < BQ24262_VBAT_WINDOW)
+		bq->vwin_len++;
+	for (i = 0; i < bq->vwin_len; i++)
+		uv = max(uv, bq->vwin[i]);
+
+	if (bq->online && bq->stat == BQ24262_STAT_DONE &&
+	    bq->end_threshold >= 100) {
+		bq->capacity = 100;
+		return;
+	}
+
+	if (!bq->online)
+		uv += BQ24262_LOAD_DROP_UV;
+	cap = bq24262_ocv_capacity(bq, uv);
+	if (cap < 0)
+		return;
+
+	if (bq->capacity < 0) {
+		bq->capacity = cap;
+	} else if (!bq->online) {
+		/* on battery: down only */
+		bq->capacity = min(bq->capacity, cap);
+	} else if (cap > bq->capacity) {
+		/* charging also lifts the voltage: rise slowly */
+		if (time_after_eq(jiffies, bq->cap_rise + BQ24262_CAP_RISE_TIME)) {
+			bq->capacity++;
+			bq->cap_rise = jiffies;
+		}
+	} else if (bq->stat != BQ24262_STAT_CHARGING) {
+		/* on the charger, not charging: the battery rests */
+		bq->capacity = cap;
+	}
+}
+
 static void bq24262_update(struct bq24262 *bq)
 {
 	unsigned int status;
@@ -225,7 +297,12 @@ static void bq24262_update(struct bq24262 *bq)
 	changed |= online != bq->online;
 	bq->online = online;
 
-	bq24262_read_vbat(bq);
+	if (!bq24262_read_vbat(bq)) {
+		int old = bq->capacity;
+
+		bq24262_update_capacity(bq);
+		changed |= old != bq->capacity;
+	}
 	bq24262_update_temp(bq);
 
 	/* charge time limit: restarts when the input is plugged in again */
@@ -378,22 +455,6 @@ static int bq24262_charger_get(struct power_supply *psy,
 	return 0;
 }
 
-static int bq24262_capacity(struct bq24262 *bq)
-{
-	int cap;
-
-	if (bq->online && bq->stat == BQ24262_STAT_DONE &&
-	    bq->end_threshold >= 100)
-		return 100;
-
-	cap = power_supply_batinfo_ocv2cap(bq->info, bq->vbat_uv, 20);
-	if (cap < 0)
-		return cap;
-
-	/* 100 % only once the charger says so */
-	return min(cap, 99);
-}
-
 static const enum power_supply_property bq24262_battery_props[] = {
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_STATUS,
@@ -434,9 +495,9 @@ static int bq24262_battery_get(struct power_supply *psy,
 		val->intval = bq->vbat_uv;
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
-		ret = bq24262_capacity(bq);
-		val->intval = ret;
-		ret = ret < 0 ? ret : 0;
+		if (bq->capacity < 0)
+			ret = -ENODATA;
+		val->intval = bq->capacity;
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
 		val->intval = bq->info->constant_charge_current_max_ua;
@@ -665,6 +726,8 @@ static int bq24262_probe(struct i2c_client *client)
 		return PTR_ERR(bq->battery);
 
 	bq->stat = -1;
+	bq->capacity = -1;
+	bq->cap_rise = jiffies - BQ24262_CAP_RISE_TIME;
 	bq24262_read_vbat(bq);
 	bq->vindpm = bq->vbat_uv >= BQ24262_VINDPM_HI_UV ? BQ24262_VINDPM_HI : 0;
 	bq24262_update_temp(bq);
@@ -726,6 +789,10 @@ static int bq24262_resume(struct device *dev)
 
 	if (bq->vbus_gpio && device_may_wakeup(dev))
 		disable_irq_wake(gpiod_to_irq(bq->vbus_gpio));
+	/* the minute before sleep is stale: start again from the rested battery */
+	mutex_lock(&bq->lock);
+	bq->vwin_len = 0;
+	mutex_unlock(&bq->lock);
 	schedule_delayed_work(&bq->work, 0);
 
 	return 0;
