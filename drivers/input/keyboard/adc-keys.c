@@ -40,14 +40,20 @@ struct adc_keys_state {
 	struct delayed_work work;
 	unsigned long poll_jiffies;
 	unsigned int settle;	/* polls left that may still see the press */
+	int candidate;		/* a change read once, to be confirmed */
 };
 
 /* Polls after a press interrupt that may find the ladder not yet settled */
 #define ADC_KEYS_IRQ_SETTLE_POLLS	3
+/*
+ * The interrupt comes as the press starts, while the ladder voltage is
+ * still on its way down past other keys' levels: a change counts only
+ * once a second read this much later agrees.
+ */
+#define ADC_KEYS_DEBOUNCE_MS		20
 
-static void adc_keys_poll(struct input_dev *input)
+static int adc_keys_read(struct adc_keys_state *st)
 {
-	struct adc_keys_state *st = input_get_drvdata(input);
 	int i, value, ret;
 	u32 diff, closest = 0xffffffff;
 	int keycode = 0;
@@ -69,6 +75,13 @@ static void adc_keys_poll(struct input_dev *input)
 	if (abs(st->keyup_voltage - value) < closest)
 		keycode = 0;
 
+	return keycode;
+}
+
+static void adc_keys_report(struct input_dev *input, int keycode)
+{
+	struct adc_keys_state *st = input_get_drvdata(input);
+
 	if (st->last_key && st->last_key != keycode)
 		input_report_key(input, st->last_key, 0);
 
@@ -79,12 +92,29 @@ static void adc_keys_poll(struct input_dev *input)
 	st->last_key = keycode;
 }
 
+static void adc_keys_poll(struct input_dev *input)
+{
+	struct adc_keys_state *st = input_get_drvdata(input);
+
+	adc_keys_report(input, adc_keys_read(st));
+}
+
 static void adc_keys_work(struct work_struct *work)
 {
 	struct adc_keys_state *st = container_of(to_delayed_work(work),
 						 struct adc_keys_state, work);
+	int keycode = adc_keys_read(st);
 
-	adc_keys_poll(st->input);
+	if (keycode != st->last_key) {
+		if (keycode != st->candidate) {
+			st->candidate = keycode;
+			schedule_delayed_work(&st->work,
+				msecs_to_jiffies(ADC_KEYS_DEBOUNCE_MS));
+			return;
+		}
+		adc_keys_report(st->input, keycode);
+	}
+	st->candidate = keycode;
 
 	if (st->last_key)
 		st->settle = 0;
