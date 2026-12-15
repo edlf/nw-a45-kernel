@@ -10,6 +10,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/regulator/consumer.h>
+#include <linux/reset.h>
 
 #include <video/mipi_display.h>
 
@@ -37,6 +38,8 @@ struct hx8379c {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi;
 	struct gpio_desc *reset_gpio;
+	/* or a reset controller: on the NW-A45 the line is an MMSYS bit */
+	struct reset_control *reset;
 	struct regulator_bulk_data supplies[2];
 };
 
@@ -121,6 +124,18 @@ static int hx8379c_prepare(struct drm_panel *panel)
 		usleep_range(100, 200);
 		gpiod_set_value_cansleep(ctx->reset_gpio, 0);
 		msleep(20);
+	} else if (ctx->reset) {
+		/*
+		 * Also what brings the panel back after its reset line lost its
+		 * level: an MMSYS register goes back to 0 (in reset) whenever the
+		 * display power domain is switched off.
+		 */
+		reset_control_deassert(ctx->reset);
+		msleep(20);
+		reset_control_assert(ctx->reset);
+		usleep_range(100, 200);
+		reset_control_deassert(ctx->reset);
+		msleep(20);
 	} else {
 		/* no reset line: the bootloader may have left it running */
 		mipi_dsi_dcs_soft_reset_multi(&dsi_ctx);
@@ -136,6 +151,7 @@ static int hx8379c_prepare(struct drm_panel *panel)
 
 	if (dsi_ctx.accum_err) {
 		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+		reset_control_assert(ctx->reset);
 		regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
 	}
 	return dsi_ctx.accum_err;
@@ -151,6 +167,7 @@ static int hx8379c_unprepare(struct drm_panel *panel)
 	mipi_dsi_msleep(&dsi_ctx, 120);
 
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+	reset_control_assert(ctx->reset);
 	regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
 	return 0;
 }
@@ -209,6 +226,11 @@ static int hx8379c_probe(struct mipi_dsi_device *dsi)
 	if (IS_ERR(ctx->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
 				     "Failed to get reset GPIO\n");
+	/* getting it changes nothing: the panel keeps running until prepare() */
+	ctx->reset = devm_reset_control_get_optional_exclusive(dev, NULL);
+	if (IS_ERR(ctx->reset))
+		return dev_err_probe(dev, PTR_ERR(ctx->reset),
+				     "Failed to get reset control\n");
 
 	ret = drm_panel_of_backlight(&ctx->panel);
 	if (ret)
