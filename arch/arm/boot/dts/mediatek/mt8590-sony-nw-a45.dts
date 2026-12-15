@@ -315,7 +315,13 @@
 	status = "okay";
 };
 
+/* the boot loader loads the CM4 firmware from the "cm4" partition */
+&cm4 {
+	status = "okay";
+};
+
 &afe {
+	mediatek,cm4 = <&cm4>;
 	status = "okay";
 };
 
