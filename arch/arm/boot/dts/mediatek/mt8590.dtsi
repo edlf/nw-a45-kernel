@@ -675,6 +675,7 @@
 			compatible = "mediatek,mt2701-mmsys", "syscon";
 			reg = <0x14000000 0x1000>;
 			#clock-cells = <1>;
+			#reset-cells = <1>;
 			power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
 		};
 
