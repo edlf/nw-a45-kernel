@@ -364,8 +364,12 @@ static int mt2701_afe_i2s_prepare(struct snd_pcm_substream *substream,
 
 	i2s_path = &afe_priv->i2s_path[i2s_num];
 
+	/*
+	 * Prepared again without a shutdown, as after an xrun: the path is
+	 * still set up and running, and only the memif restarts.
+	 */
 	if (i2s_path->occupied[substream->stream])
-		return -EBUSY;
+		return 0;
 
 	if (!i2s_path->slave) {
 		ret = mt2701_mclk_configuration(afe, mode ? 1 : i2s_num);
