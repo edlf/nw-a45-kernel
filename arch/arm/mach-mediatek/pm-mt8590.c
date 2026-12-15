@@ -251,6 +251,59 @@ static const struct {
 };
 
 static void __iomem *spm, *wdt, *topck, *apmixed;
+
+/*
+ * DCM: the hardware's own clock gating and slowing of idle buses, as the
+ * vendor's mt_dcm_init() sets it up at boot (CPU, infra and peripheral
+ * parts; the boot loader leaves most of it off). The infra and peripheral
+ * settings survive suspend; the CPU bus one does not when CPU0 powers down.
+ */
+#define INFRACFG_AO_BASE	0x10001000
+#define  TOP_CKDIV1		0x008
+#define  TOP_DCMCTL		0x010
+#define  TOP_DCMDBC		0x014
+#define  INFRA_DCMCTL		0x050
+#define  INFRA_DCMDBC		0x054
+#define  INFRA_DCMFSEL		0x058
+#define PERICFG_BASE		0x10003000
+#define  PERI_DCMCTL		0x050
+#define  PERI_DCMDBC		0x054
+#define  PERI_DCMFSEL		0x058
+#define MCUSYS_CFG_BASE		0x10200000
+#define  CA7_MISC_CONFIG	0x005c
+#define  MCU_BIU_CON		0x8000
+
+static bool dcm = true;
+module_param(dcm, bool, 0444);
+
+static void __iomem *infracfg, *pericfg, *mcusys;
+
+static void dcm_rmw(void __iomem *reg, u32 clr, u32 set)
+{
+	writel((readl(reg) & ~clr) | set, reg);
+}
+
+static void mt8590_dcm_cpu(void)
+{
+	dcm_rmw(mcusys + MCU_BIU_CON, 0, BIT(12));
+	dcm_rmw(mcusys + CA7_MISC_CONFIG, 0, BIT(9));
+}
+
+static void mt8590_dcm_init(void)
+{
+	mt8590_dcm_cpu();
+
+	dcm_rmw(infracfg + TOP_CKDIV1, 0x1f, 0);		/* bus at 1/1 */
+	dcm_rmw(infracfg + TOP_DCMCTL, 0, 0x7);
+	dcm_rmw(infracfg + TOP_DCMDBC, 0, 0x1);
+	dcm_rmw(infracfg + INFRA_DCMCTL, 0, 0x303);
+	dcm_rmw(infracfg + INFRA_DCMDBC, 0x7f, 0x300);
+	writel(0xfff0f0f8, infracfg + INFRA_DCMFSEL);
+
+	dcm_rmw(pericfg + PERI_DCMCTL, 0x1f00, 0xf3);
+	dcm_rmw(pericfg + PERI_DCMDBC, 0x7f, BIT(7));
+	dcm_rmw(pericfg + PERI_DCMFSEL, 0x1f0f07, 0);
+}
 static u32 mux_cfg[ARRAY_SIZE(sleep_mux_gates)];
 static bool univpll_was_on;
 
@@ -610,6 +663,8 @@ static int mt8590_pm_enter(suspend_state_t state)
 	spm_w(SPM_SLEEP_ISR_STATUS, ISR_PCM_RETURN);
 	spm_w(SPM_PCM_SW_INT_CLEAR, BIT(0));
 	lp_setting_after();
+	if (dcm)
+		mt8590_dcm_cpu();
 	spin_unlock_irqrestore(&spm_lock, flags);
 
 	if (pdn) {
@@ -652,6 +707,13 @@ static int __init mt8590_pm_init(void)
 	wdt = ioremap(TOPRGU_BASE, 0x100);
 	topck = ioremap(TOPCKGEN_BASE, 0x100);
 	apmixed = ioremap(APMIXED_BASE, 0x400);
+	infracfg = ioremap(INFRACFG_AO_BASE, 0x100);
+	pericfg = ioremap(PERICFG_BASE, 0x100);
+	mcusys = ioremap(MCUSYS_CFG_BASE, 0x9000);
+	if (dcm && infracfg && pericfg && mcusys) {
+		mt8590_dcm_init();
+		pr_info("mt8590-pm: DCM on\n");
+	}
 	spm_init();
 	ret = request_irq(irq, spm_irq, IRQF_NO_SUSPEND, "mt8590-spm", NULL);
 	if (ret)
