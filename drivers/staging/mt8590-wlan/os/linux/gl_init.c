@@ -4004,14 +4004,16 @@ static int __init initWlan(void)
         aucDebugModule[i] = DBG_CLASS_MASK; //enable all
     }
 #else
-    // Initial debug level is D1
+    /*
+     * Errors, warnings and state changes only: the vendor default (D1) also
+     * logged every event, trace and info line, a stream of kernel messages
+     * (and console writes) for as long as the radio was up. More through
+     * /proc/net/<wlan device>/dbg_level when needed.
+     */
     for (i = 0; i < DBG_MODULE_NUM; i++) {
         aucDebugModule[i] = DBG_CLASS_ERROR | \
             DBG_CLASS_WARN | \
-            DBG_CLASS_STATE | \
-            DBG_CLASS_EVENT | \
-            DBG_CLASS_TRACE | \
-            DBG_CLASS_INFO;
+            DBG_CLASS_STATE;
     }
     aucDebugModule[DBG_TX_IDX] &= ~(DBG_CLASS_EVENT | \
         DBG_CLASS_TRACE | \

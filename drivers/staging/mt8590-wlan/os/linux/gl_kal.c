@@ -4597,7 +4597,7 @@ kalIndicateRxMgmtFrame (
             DBGLOG(AIS, TRACE, ("RX Probe Rsp at channel %d ", ucChnlNum));
             break;
         case MAC_FRAME_ACTION:
-            printk("RX Action frame at channel %d ", ucChnlNum);
+            DBGLOG(AIS, TRACE, ("RX Action frame at channel %d ", ucChnlNum));
             break;
         default:
             DBGLOG(AIS, TRACE, ("RX Packet:%d at channel %d ", prWlanHeader->u2FrameCtrl, ucChnlNum));

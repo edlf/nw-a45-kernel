@@ -2664,7 +2664,7 @@ rsnCheckRxMgmt (
         if (prAssocReqFrame->aucDestAddr[0] & BIT(0))
             fgUnicast = FALSE;
 
-        LOG_FUNC("QM RX MGT: rsnCheckRxMgmt = %d 0x%x %d ucSubtype=%x\n", fgUnicast, prHifRxHdr->ucReserved, (prHifRxHdr->ucReserved & CONTROL_FLAG_UC_MGMT_NO_ENC), ucSubtype);
+        DBGLOG(RSN, TRACE, ("QM RX MGT: rsnCheckRxMgmt = %d 0x%x %d ucSubtype=%x\n", fgUnicast, prHifRxHdr->ucReserved, (prHifRxHdr->ucReserved & CONTROL_FLAG_UC_MGMT_NO_ENC), ucSubtype));
 
         if (prHifRxHdr->ucReserved & CONTROL_FLAG_UC_MGMT_NO_ENC) {
             /* "Dropped unprotected Robust Action frame from an MFP STA" */
