@@ -786,3 +786,12 @@
 &cpu1 {
 	proc-supply = <&mt6323_vproc_reg>;
 };
+
+/*
+ * The player runs at 20-40 C with trips at 85 C and up: a reading every five
+ * seconds is plenty there, and the zone goes back to one a second (the
+ * passive delay) as soon as the first trip is crossed.
+ */
+&cpu_thermal {
+	polling-delay = <5000>;
+};
