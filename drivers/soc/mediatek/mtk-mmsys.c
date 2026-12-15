@@ -12,6 +12,7 @@
 #include <linux/platform_device.h>
 #include <linux/reset-controller.h>
 #include <linux/soc/mediatek/mtk-mmsys.h>
+#include <linux/pm_runtime.h>
 
 #include "mtk-mmsys.h"
 #include "mt8167-mmsys.h"
@@ -434,6 +435,16 @@ static int mtk_mmsys_probe(struct platform_device *pdev)
 		dev_dbg(dev, "No mediatek,gce-client-reg!\n");
 
 	platform_set_drvdata(pdev, mmsys);
+
+	/*
+	 * No reference of its own: the registers are only touched while the
+	 * CRTC is on, and its first component holds the display power domain
+	 * on for as long. Enabled, the device no longer counts as in use and
+	 * the domain can power off with the screen.
+	 */
+	ret = devm_pm_runtime_enable(dev);
+	if (ret)
+		return ret;
 
 	clks = platform_device_register_data(&pdev->dev, mmsys->data->clk_driver,
 					     PLATFORM_DEVID_AUTO, NULL, 0);
