@@ -25,10 +25,17 @@
 
 #define MMSYS_SW_RESET_PER_REG 32
 
+/*
+ * MMSYS_SW_RST_B at 0x138 holds one active-low reset per display module;
+ * the next word, MMSYS_LCM_RST_B at 0x13c, is the panel's reset line in its
+ * bit 0 (reset 32), as the MT8590 vendor display driver drives it.
+ */
 static const struct mtk_mmsys_driver_data mt2701_mmsys_driver_data = {
 	.clk_driver = "clk-mt2701-mm",
 	.routes = mmsys_default_routing_table,
 	.num_routes = ARRAY_SIZE(mmsys_default_routing_table),
+	.sw0_rst_offset = 0x138,
+	.num_resets = 33,
 };
 
 static const struct mtk_mmsys_driver_data mt2712_mmsys_driver_data = {
