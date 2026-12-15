@@ -369,6 +369,17 @@
 		touchscreen-inverted-x;
 		touchscreen-inverted-y;
 	};
+
+	/*
+	 * The codec's companion microcontroller (MKL17Z32, firmware 01.55),
+	 * for noise-cancelling headphones. It runs from power-on; its driver
+	 * puts it into deep sleep. Its other pins (UCON_XRESET GPIO39,
+	 * UCON_REQ GPIO56, UCON_XFWUPDATE GPIO42) stay as the boot left them.
+	 */
+	microcontroller@4a {
+		compatible = "sony,cxd3778gf-ucon";
+		reg = <0x4a>;
+	};
 };
 
 &dsi {
