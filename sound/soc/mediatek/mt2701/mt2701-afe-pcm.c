@@ -17,6 +17,7 @@
 
 #include "mt2701-afe-common.h"
 #include "mt2701-afe-clock-ctrl.h"
+#include "mt8590-lp-pcm.h"
 #include "../common/mtk-afe-platform-driver.h"
 #include "../common/mtk-afe-fe-dai.h"
 
@@ -529,6 +530,9 @@ static int mt2701_simple_fe_startup(struct snd_pcm_substream *substream,
 
 	/* can't run single DL & DLM at the same time */
 	if (stream_dir == SNDRV_PCM_STREAM_PLAYBACK) {
+		/* nor DL1 while the CM4 plays on it */
+		if (dai->id == MT2701_MEMIF_DL1 && mt8590_lp_busy(afe))
+			return -EBUSY;
 		memif_tmp = &afe->memif[MT2701_MEMIF_DLM];
 		if (memif_tmp->substream) {
 			dev_warn(afe->dev, "memif is not available");
@@ -1744,6 +1748,8 @@ static irqreturn_t mt2701_asys_isr(int irq_id, void *dev)
 	u32 status;
 
 	regmap_read(afe->regmap, ASYS_IRQ_STATUS, &status);
+	/* the CM4's IRQ is its own to clear */
+	status &= ~mt8590_lp_asys_irqs(afe);
 	regmap_write(afe->regmap, ASYS_IRQ_CLR, status);
 
 	for (id = 0; id < MT2701_MEMIF_NUM; ++id) {
@@ -1888,6 +1894,11 @@ static int mt2701_afe_pcm_dev_probe(struct platform_device *pdev)
 		goto err_platform;
 	}
 
+	/* MT8590: the CM4's low-power playback, where the board has it */
+	ret = mt8590_lp_probe(afe);
+	if (ret)
+		goto err_platform;
+
 	return 0;
 
 err_platform:
@@ -1922,7 +1933,20 @@ static const struct of_device_id mt2701_afe_pcm_dt_match[] = {
 };
 MODULE_DEVICE_TABLE(of, mt2701_afe_pcm_dt_match);
 
+static int mt2701_afe_suspend(struct device *dev)
+{
+	mt8590_lp_suspend(dev_get_drvdata(dev));
+	return 0;
+}
+
+static int mt2701_afe_resume(struct device *dev)
+{
+	mt8590_lp_resume(dev_get_drvdata(dev));
+	return 0;
+}
+
 static const struct dev_pm_ops mt2701_afe_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(mt2701_afe_suspend, mt2701_afe_resume)
 	RUNTIME_PM_OPS(mt2701_afe_runtime_suspend,
 		       mt2701_afe_runtime_resume, NULL)
 };
@@ -1937,7 +1961,24 @@ static struct platform_driver mt2701_afe_pcm_driver = {
 	.remove = mt2701_afe_pcm_dev_remove,
 };
 
-module_platform_driver(mt2701_afe_pcm_driver);
+static struct platform_driver * const mt2701_afe_drivers[] = {
+	&mt8590_lp_pcm_driver,
+	&mt2701_afe_pcm_driver,
+};
+
+static int __init mt2701_afe_init(void)
+{
+	return platform_register_drivers(mt2701_afe_drivers,
+					 ARRAY_SIZE(mt2701_afe_drivers));
+}
+module_init(mt2701_afe_init);
+
+static void __exit mt2701_afe_exit(void)
+{
+	platform_unregister_drivers(mt2701_afe_drivers,
+				    ARRAY_SIZE(mt2701_afe_drivers));
+}
+module_exit(mt2701_afe_exit);
 
 MODULE_DESCRIPTION("Mediatek ALSA SoC AFE platform driver for 2701");
 MODULE_AUTHOR("Garlic Tseng <garlic.tseng@mediatek.com>");
