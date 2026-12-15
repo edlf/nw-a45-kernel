@@ -29,6 +29,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
+#include <linux/soc/mediatek/mt8590-pm.h>
 #include <linux/vmalloc.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
@@ -66,6 +67,9 @@
 #define LP_SLAVE_CLOCK		0x50
 #define LP_UNIVPLL_KEEP		0x54
 #define LP_INFO_SIZE		0x58
+
+#define LP_MODE_NORMAL		0
+#define LP_MODE_LOWPOWER	1
 
 #define LP_CMD_NONE		0
 #define LP_CMD_PLAYBACK_START	1
@@ -137,6 +141,16 @@ static void lp_enter_region(struct mt8590_lp *lp, u32 region)
 static void lp_leave_region(struct mt8590_lp *lp, u32 region)
 {
 	lp_wr(lp, region + 4 + 4 * LP_CPU_AP, 0);
+}
+
+/* the vendor's lp_switch_mode(): the A7s are going off, or are back */
+static void mt8590_lp_set_mode(void *data, bool low_power)
+{
+	struct mt8590_lp *lp = data;
+
+	lp_enter_region(lp, LP_MODE_REGION);
+	lp_wr(lp, LP_MODE, low_power ? LP_MODE_LOWPOWER : LP_MODE_NORMAL);
+	lp_leave_region(lp, LP_MODE_REGION);
 }
 
 static int lp_cmd(struct mt8590_lp *lp, u32 cmd)
@@ -402,9 +416,12 @@ static int mt8590_lp_trigger(struct snd_soc_component *component,
 		spin_lock_irqsave(&lp->lock, flags);
 		lp->running = true;
 		spin_unlock_irqrestore(&lp->lock, flags);
+		/* from now on the A7s may go off while it plays */
+		mt8590_pm_set_lp(true, mt8590_lp_set_mode, lp);
 		return 0;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
+		mt8590_pm_set_lp(false, NULL, NULL);
 		spin_lock_irqsave(&lp->lock, flags);
 		lp->running = false;
 		spin_unlock_irqrestore(&lp->lock, flags);

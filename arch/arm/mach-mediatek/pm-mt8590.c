@@ -8,6 +8,7 @@
  * the firmware are those of the vendor kernel (mt_spm_sleep.c,
  * spm_go_to_sleep() with the CPU kept powered); only CPU0 may be online.
  */
+#include <linux/context_tracking.h>
 #include <linux/cpu_pm.h>
 #include <linux/cpuidle.h>
 #include <linux/delay.h>
@@ -17,7 +18,10 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
+#include <linux/soc/mediatek/mt8590-pm.h>
 #include <linux/suspend.h>
+#include <clocksource/arm_arch_timer.h>
+#include <asm/arch_timer.h>
 #include <asm/barrier.h>
 #include <asm/cacheflush.h>
 #include <asm/cpuidle.h>
@@ -90,10 +94,22 @@
 #define WAKE_SRC_KP			BIT(2)
 #define WAKE_SRC_EINT			BIT(5)
 #define WAKE_SRC_CONN_WDT		BIT(6)
+#define WAKE_SRC_IRRX			BIT(8)
 #define WAKE_SRC_CONN			BIT(10)
 #define WAKE_SRC_USB_CD			BIT(14)
+#define WAKE_SRC_USB_PDN		BIT(16)
 #define WAKE_SRC_THERM			BIT(21)
+#define WAKE_SRC_CM4SYS			BIT(23)
 #define WAKE_SRC_SYSPWREQ		BIT(24)
+/*
+ * Ultra deep idle: the CM4 plays and wakes the A7s when its ring runs low.
+ * No timer and no audio interrupt: kernel timers wait for that wake.
+ */
+#define WAKE_SRC_ULTRA_DP		(WAKE_SRC_CM4SYS | WAKE_SRC_KP |	\
+					 WAKE_SRC_EINT | WAKE_SRC_CONN_WDT |	\
+					 WAKE_SRC_IRRX | WAKE_SRC_CONN |	\
+					 WAKE_SRC_USB_CD | WAKE_SRC_USB_PDN |	\
+					 WAKE_SRC_THERM | WAKE_SRC_SYSPWREQ)
 #define WAKE_SRC_SUSPEND		(WAKE_SRC_KP | WAKE_SRC_EINT |		\
 					 WAKE_SRC_CONN_WDT | WAKE_SRC_CONN |	\
 					 WAKE_SRC_USB_CD | WAKE_SRC_THERM |	\
@@ -216,6 +232,107 @@ static const u32 pcm_suspend_vec[] = {
 	EVENT_VEC(31, 1, 0, 107),	/* APSRC sleep */
 };
 
+/*
+ * The vendor's pcm_ultra_dpidle (pcm_deepidle_MT8590_2016_07_04_v6, the
+ * same in the NW-A40 and NW-A50 kernels): deep idle with the A7 cluster
+ * off, Vproc at 1.05 V and the CM4 told (its IRQ 12) on entry.
+ */
+static const u32 pcm_ultra_dpidle[] __aligned(4) = {
+	0x1b00001f, 0x7fffe7ff, 0xf0000000, 0x17c07c1f, 0x1b00001f, 0x7fffe7ff,
+	0xf0000000, 0x17c07c1f, 0xc0c01a80, 0x17c07c1f, 0xc0c01760, 0x10c0041f,
+	0x1800001f, 0x17cf0f16, 0x18d0001f, 0x1000660c, 0x80c10c01, 0xd8000323,
+	0x17c07c1f, 0x1940001f, 0x10006240, 0xe1600f16, 0xe1600f1e, 0xe1600f0e,
+	0xe1600f0f, 0x19c0001f, 0x001c4ba6, 0x1b80001f, 0x20000030, 0x1800001f,
+	0x07cf0f16, 0x1b80001f, 0x20000a50, 0x1800001f, 0x07ce0f16, 0x1b80001f,
+	0x20000300, 0x1800001f, 0x078e0f16, 0x1b80001f, 0x20000300, 0x1800001f,
+	0x038e0f16, 0x1b80001f, 0x20000300, 0x1800001f, 0x038e0e16, 0x1800001f,
+	0x038e0e12, 0x1b80001f, 0x200000ed, 0x18c0001f, 0x100040e4, 0x1910001f,
+	0x100040e4, 0xa1158404, 0xe0c00004, 0x1b80001f, 0x2000000a, 0x81358404,
+	0xe0c00004, 0x1940001f, 0x10006240, 0xe1600f0d, 0x1b80001f, 0x2000000e,
+	0x19c0001f, 0x000c4ba6, 0x19c0001f, 0x000c4ba4, 0xa1110404, 0xe0c00004,
+	0x1b80001f, 0x20000020, 0x81310404, 0xe0c00004, 0xe8208000, 0x10006354,
+	0xfffffa43, 0x19c0001f, 0x000d4ba4, 0xc0c019e0, 0x17c07c1f, 0x1b00001f,
+	0xbfffe7ff, 0xf0000000, 0x17c07c1f, 0x1b80001f, 0x20000fdf, 0x1890001f,
+	0x10006b04, 0x80800402, 0xd8001262, 0x17c07c1f, 0x8880000d, 0x00000024,
+	0x1b00001f, 0xbfffe7ff, 0xd8001262, 0x17c07c1f, 0x1b00001f, 0x3fffe7ff,
+	0x1b80001f, 0x20000004, 0xd800126c, 0x17c07c1f, 0xc0c01a80, 0x17c07c1f,
+	0xe8208000, 0x10006354, 0xfffffbff, 0x19c0001f, 0x001c4be4, 0x1880001f,
+	0x10006320, 0xc0c01640, 0xe080000f, 0xd8001263, 0x17c07c1f, 0xe080001f,
+	0x1a10001f, 0x10002080, 0x1a80001f, 0x10002080, 0xa2000c08, 0xe2800008,
+	0x1800001f, 0x038e0e16, 0x1800001f, 0x038e0f16, 0x1800001f, 0x07ce0f16,
+	0x1800001f, 0x17cf0f16, 0x18c0001f, 0x10006240, 0xe0e00f0f, 0xe0e00f1e,
+	0xe0e00f12, 0xc0c01760, 0x10c07c1f, 0x1800001f, 0x17cf0f36, 0xc0c019e0,
+	0x17c07c1f, 0x1b00001f, 0x7fffe7ff, 0xf0000000, 0x17c07c1f, 0xd80013aa,
+	0x17c07c1f, 0xe2e00036, 0x1380201f, 0xe2e0003e, 0x1380201f, 0xe2e0002e,
+	0x1380201f, 0xd82014aa, 0x17c07c1f, 0xe2e0006e, 0xe2e0004e, 0xe2e0004c,
+	0x1b80001f, 0x20000020, 0xe2e0004d, 0xf0000000, 0x17c07c1f, 0xd800156a,
+	0x17c07c1f, 0xe2e0006d, 0xe2e0002d, 0xd820160a, 0x17c07c1f, 0xe2e0002f,
+	0xe2e0003e, 0xe2e00032, 0xf0000000, 0x17c07c1f, 0xa1d08407, 0x1b80001f,
+	0x200000ed, 0x80eab401, 0x1a00001f, 0x10006814, 0xe2000003, 0xf0000000,
+	0x17c07c1f, 0x1a00001f, 0x10006604, 0xd80018e3, 0x17c07c1f, 0xe2200004,
+	0x1b80001f, 0x2000009e, 0xe2200006, 0x1b80001f, 0x2000009e, 0xd82019a3,
+	0x17c07c1f, 0xe2200005, 0x1b80001f, 0x2000009e, 0xe2200007, 0x1b80001f,
+	0x2000009e, 0xf0000000, 0x17c07c1f, 0xe8208000, 0x11018030, 0x00000000,
+	0xf0000000, 0x17c07c1f, 0xe8208000, 0x11018030, 0x00000001, 0xf0000000,
+	0x17c07c1f, 0x18c0001f, 0x80000000, 0x1a10001f, 0x10002058, 0x1a80001f,
+	0x10002058, 0xa2000c08, 0xe2800008, 0x1a10001f, 0x1000206c, 0x1a80001f,
+	0x1000206c, 0xa2000c08, 0xe2800008, 0xf0000000, 0x17c07c1f, 0xa1d40407,
+	0x1391841f, 0xa1d90407, 0xf0000000, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f,
+	0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f,
+	0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f,
+	0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x17c07c1f, 0x1840001f, 0x00000001,
+	0xa1d48407, 0xc0c019e0, 0x17c07c1f, 0x1b00001f, 0x3fffe7ff, 0x1b80001f,
+	0xd00f0000, 0x8880000c, 0x3fffe7ff, 0xd8003a82, 0x1140041f, 0xe8208000,
+	0x10006354, 0xfffffa43, 0xa1d10407, 0x1b80001f, 0x20000080, 0x1950001f,
+	0x10006400, 0x80d70405, 0xd8002603, 0x17c07c1f, 0x89c00007, 0xffffeffe,
+	0x18c0001f, 0x10006200, 0xc0c014e0, 0x12807c1f, 0xe8208000, 0x1000625c,
+	0x00000001, 0x1b80001f, 0x20000080, 0xc0c014e0, 0x1280041f, 0x18c0001f,
+	0x10006208, 0xc0c014e0, 0x12807c1f, 0xe8208000, 0x10006248, 0x00000000,
+	0x1b80001f, 0x20000080, 0xc0c014e0, 0x1280041f, 0xc0c01d20, 0x17c07c1f,
+	0x1b00001f, 0xffffffff, 0x1b80001f, 0xd0010000, 0x8880000c, 0x3fffe7ff,
+	0xd8003682, 0x17c07c1f, 0x8880000c, 0x40000000, 0xd8002642, 0x17c07c1f,
+	0xe8208000, 0x10006354, 0xfffffbff, 0xe8208000, 0x10006310, 0x0b1600f8,
+	0x19c0001f, 0x000d4ba4, 0x1b80001f, 0x20000030, 0xc0c01a80, 0x17c07c1f,
+	0xc0c01b20, 0x17c07c1f, 0x1800001f, 0x00000012, 0x1800001f, 0x00000e12,
+	0x1800001f, 0x03800e12, 0x1800001f, 0x038e0e12, 0xc0c019e0, 0x17c07c1f,
+	0x1900001f, 0x10006b04, 0x1950001f, 0x10006b04, 0xa1400405, 0xe1000005,
+	0xe8208000, 0x100063e0, 0x00000008, 0x1b00001f, 0xbfffe7ff, 0x1b80001f,
+	0x90100000, 0x17c07c1f, 0x17c07c1f, 0xc0c01a80, 0x17c07c1f, 0x80881c01,
+	0xd80034a2, 0x17c07c1f, 0xc0c01760, 0x10c0041f, 0x18c0001f, 0x10006240,
+	0xe0e00f16, 0xe0e00f1e, 0xe0e00f0e, 0xe0e00f0f, 0x1800001f, 0x07cf0f16,
+	0x1b80001f, 0x20000a50, 0x1800001f, 0x07c00f16, 0x1b80001f, 0x20000300,
+	0x1800001f, 0x04000f16, 0x1b80001f, 0x20000300, 0x1800001f, 0x00000f16,
+	0x1b80001f, 0x20000300, 0x1800001f, 0x00000016, 0x10007c1f, 0x1b80001f,
+	0x2000049c, 0x18c0001f, 0x100040e4, 0x1910001f, 0x100040e4, 0xa1158404,
+	0xe0c00004, 0x1b80001f, 0x2000000a, 0x81358404, 0xe0c00004, 0x1940001f,
+	0x10006240, 0xe1600f0d, 0x1b80001f, 0x2000000e, 0x19c0001f, 0x00044b24,
+	0x1b80001f, 0x200000ed, 0xa1110404, 0xe0c00004, 0x1b80001f, 0x20000020,
+	0x81310404, 0xe0c00004, 0xe8208000, 0x10006354, 0xfffffa43, 0xd8203682,
+	0x17c07c1f, 0x1800001f, 0x03800e12, 0x1b80001f, 0x20000300, 0x1800001f,
+	0x00000e12, 0x1b80001f, 0x20000300, 0x1800001f, 0x00000012, 0x10007c1f,
+	0x1b80001f, 0x2000079e, 0x19c0001f, 0x00054b24, 0x19c0001f, 0x00014b24,
+	0x19c0001f, 0x00014a24, 0x1950001f, 0x10006400, 0x80d70405, 0xd8003a83,
+	0x17c07c1f, 0x18c0001f, 0x10006208, 0x1212841f, 0xc0c012a0, 0x12807c1f,
+	0xe8208000, 0x10006248, 0x00000001, 0x1b80001f, 0x20000080, 0xc0c012a0,
+	0x1280041f, 0x18c0001f, 0x10006200, 0xc0c012a0, 0x12807c1f, 0xe8208000,
+	0x1000625c, 0x00000000, 0x1b80001f, 0x20000080, 0xc0c012a0, 0x1280041f,
+	0x19c0001f, 0x00015820, 0x1ac0001f, 0x55aa55aa, 0x10007c1f, 0xc0c019e0,
+	0x17c07c1f, 0x80cab001, 0x808cb401, 0x80800c02, 0xd8203c22, 0x17c07c1f,
+	0xa1d78407, 0x1240301f, 0xe8208000, 0x100063e0, 0x00000001, 0x1b00001f,
+	0x00202000, 0x1b80001f, 0x80001000, 0x8880000c, 0x00200000, 0xd8003e42,
+	0x17c07c1f, 0xe8208000, 0x100063e0, 0x00000002, 0x1b80001f, 0x00001000,
+	0x809c840d, 0xd8203ca2, 0x17c07c1f, 0xa1d78407, 0x1890001f, 0x10006014,
+	0x18c0001f, 0x10006014, 0xa0978402, 0xe0c00002, 0x1b80001f, 0x00001000,
+	0xf0000000,
+};
+
+static const u32 pcm_ultra_dpidle_vec[] = {
+	EVENT_VEC(11, 1, 0, 0),		/* 26M wake */
+	EVENT_VEC(12, 1, 0, 4),		/* 26M sleep */
+	EVENT_VEC(30, 1, 0, 8),		/* APSRC wake */
+	EVENT_VEC(31, 1, 0, 87),	/* APSRC sleep */
+};
+
 /* TOPRGU, to reset the board if a test sleep never comes back */
 #define TOPRGU_BASE		0x10007000
 #define WDT_MODE		0x00
@@ -252,7 +369,35 @@ static const struct {
 	{ 0xf0, BIT(15) | BIT(23) },		/* 8bdac, aud2dvd */
 };
 
-static void __iomem *spm, *wdt, *topck, *apmixed;
+static void __iomem *spm, *wdt, *topck, *apmixed, *cmsys, *gicd;
+
+#define CLK_CFG_0		0x040
+#define  CLK_AXI_SEL		GENMASK(2, 0)
+#define  CLK_AXI_SEL_SYSPLL1_D2	1
+#define CLK_CFG_14		0x0e0
+#define  CLK_CMSYS_SEL		GENMASK(19, 16)
+#define CLK_SCP_CFG_1		0x204
+#define CMSYS_BASE		0x11018000
+#define GICD_BASE		0x10211000
+#define  GICD_TYPER		0x004
+#define  GICD_ISENABLER(n)	(0x100 + 4 * (n))
+#define  GICD_ICENABLER(n)	(0x180 + 4 * (n))
+#define  GICD_SPI_WORDS		8	/* 256 SPIs */
+#define SPM_GIC_IRQ		(32 + 117)
+#define  CMSYS_DPIDLE_FLAG	0x30
+/*
+ * The vendor's dpidle_condition_mask: clocks that must all be gated (their
+ * PDN status bits set), USB, BTIF and the card controllers among them
+ */
+#define PERI_PDN0_STA		0x018
+#define  PERI0_ULP_OFF		0x47f5effd
+#define  PERI0_USB0		BIT(10)
+#define PERI_PDN1_STA		0x01c
+#define  PERI1_ULP_OFF		0x00000ffc
+#define INFRA_PDN_STA		0x048
+#define  INFRA_ULP_OFF		0x0100e090
+#define PWR_STA_CONN		BIT(1)
+#define PWR_STA_DISP		BIT(3)
 
 /*
  * DCM: the hardware's own clock gating and slowing of idle buses, as the
@@ -331,6 +476,9 @@ static int mt8590_slow_idle_enter(struct cpuidle_device *dev,
 	return index;
 }
 
+static int mt8590_ulp_idle_enter(struct cpuidle_device *dev,
+				 struct cpuidle_driver *drv, int index);
+
 static struct cpuidle_driver mt8590_idle_driver = {
 	.name = "mt8590_idle",
 	.owner = THIS_MODULE,
@@ -343,8 +491,17 @@ static struct cpuidle_driver mt8590_idle_driver = {
 			.name = "slidle",
 			.desc = "WFI with bus DCM",
 		},
+		{
+			.enter = mt8590_ulp_idle_enter,
+			.exit_latency = 5000,
+			.target_residency = 20000,
+			/* RCU is switched off in here, around the power-down */
+			.flags = CPUIDLE_FLAG_TIMER_STOP | CPUIDLE_FLAG_RCU_IDLE,
+			.name = "ulpidle",
+			.desc = "CPU off while the CM4 plays",
+		},
 	},
-	.state_count = 2,
+	.state_count = 3,
 };
 static u32 mux_cfg[ARRAY_SIZE(sleep_mux_gates)];
 static bool univpll_was_on;
@@ -463,6 +620,14 @@ static int mt8590_errata_802022(void)
 	return ret;
 }
 
+static u32 spm_r(unsigned int reg)
+{
+	return readl(spm + reg);
+}
+
+static int pdn_mode = MT8590_SHUTDOWN_MODE;
+static int pdn_tee_ret;
+
 static int mt8590_cpu_pdn_finish(unsigned long arg)
 {
 	int (*dormant)(int mode) = (void *)arg;
@@ -477,17 +642,41 @@ static int mt8590_cpu_pdn_finish(unsigned long arg)
 	isb();
 	flush_cache_all();
 	asm volatile("clrex");
-	dormant(MT8590_SHUTDOWN_MODE);
+	pdn_tee_ret = dormant(pdn_mode);
 
-	/* the TEE returned: woken before the power went, so carry on */
+	/*
+	 * The TEE has saved its state and returns: the SPM powers the CPU
+	 * down once it sits in WFI, and it then comes back through
+	 * cpu_resume. Wait there until it does, or until the SPM is done
+	 * without it (an early wake), not to be powered down later in the
+	 * middle of the clean-up, then to resume into a stale context.
+	 */
+	if (!pdn_tee_ret) {
+		u64 end = __arch_counter_get_cntpct() +
+			  5ULL * arch_timer_get_rate();
+
+		u32 actlr;
+
+		/*
+		 * Out of coherency, as the vendor's switch_to_amp(): the
+		 * power controller takes a Cortex-A7 down only then
+		 */
+		asm volatile("mrc p15, 0, %0, c1, c0, 1" : "=r" (actlr));
+		asm volatile("mcr p15, 0, %0, c1, c0, 1" : : "r" (actlr & ~BIT(6)));
+		isb();
+		while (!(spm_r(SPM_SLEEP_ISR_RAW_STA) | spm_r(SPM_SLEEP_ISR_STATUS)) &&
+		       __arch_counter_get_cntpct() < end) {
+			dsb();
+			wfi();
+		}
+		asm volatile("mcr p15, 0, %0, c1, c0, 1" : : "r" (actlr));
+		isb();
+	}
+
+	/* the SPM woke us before the power went, so carry on */
 	set_cr(get_cr() | CR_C);
 	isb();
 	return 1;
-}
-
-static u32 spm_r(unsigned int reg)
-{
-	return readl(spm + reg);
 }
 
 static void spm_w(unsigned int reg, u32 val)
@@ -725,6 +914,313 @@ static int mt8590_pm_enter(suspend_state_t state)
 	return ret;
 }
 
+/*
+ * Ultra deep idle (the vendor's spm_go_to_dpidle(mode 1)): while the CM4
+ * plays (mt8590-lp-pcm), the A7 cluster powers off and the SPM wakes it
+ * for the CM4, a key, USB or the thermal sensor. Off by default for now.
+ */
+static bool ulp;
+module_param(ulp, bool, 0644);
+/* why the last attempt was refused: the ULP_NO_* bits */
+static unsigned int ulp_why;
+module_param(ulp_why, uint, 0444);
+#define ULP_NO_CPU		BIT(0)
+#define ULP_NO_CONN		BIT(1)
+#define ULP_NO_DISP		BIT(2)
+#define ULP_NO_PERI0		BIT(3)
+#define ULP_NO_PERI1		BIT(4)
+#define ULP_NO_INFRA		BIT(5)
+
+/*
+ * For tests, with the cable out: the USB glue keeps its clocks on without
+ * a cable, and nothing touches it while the A7s are off.
+ */
+static bool ulp_skip_usb;
+module_param(ulp_skip_usb, bool, 0644);
+static unsigned int ulp_entries, ulp_blocked, ulp_cpu_off, ulp_irq_pending;
+module_param(ulp_irq_pending, uint, 0444);
+module_param(ulp_entries, uint, 0444);
+module_param(ulp_blocked, uint, 0444);
+module_param(ulp_cpu_off, uint, 0444);
+static u32 ulp_last_wake;
+module_param(ulp_last_wake, uint, 0444);
+
+/* the vendor's DORMANT_MODE: the L2 keeps its power in deep idle */
+#define MT8590_DORMANT_MODE	2
+
+static struct {
+	bool playing;
+	void (*set_mode)(void *data, bool low_power);
+	void *data;
+} lp_audio;
+
+void mt8590_pm_set_lp(bool playing, void (*set_mode)(void *data, bool low_power),
+		      void *data)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&spm_lock, flags);
+	lp_audio.set_mode = set_mode;
+	lp_audio.data = data;
+	lp_audio.playing = playing && set_mode;
+	spin_unlock_irqrestore(&spm_lock, flags);
+}
+EXPORT_SYMBOL_GPL(mt8590_pm_set_lp);
+
+/*
+ * As the vendor's dpidle_can_enter(): one CPU, the connectivity and display
+ * domains off, and the bus masters gated. The CM4 switches UNIVPLL and the
+ * bus down to the crystal in there, under anything still running on them.
+ */
+/*
+ * An interrupt pending at this CPU (ISR.I/F) ends its WFI at once, the SGIs
+ * among them unmaskable, and the SPM never sees it settle: then don't go
+ */
+static bool mt8590_irq_pending(void)
+{
+	u32 isr;
+
+	asm volatile("mrc p15, 0, %0, c12, c1, 0" : "=r" (isr));
+	if (isr & (BIT(7) | BIT(6))) {
+		ulp_irq_pending++;
+		return true;
+	}
+	return false;
+}
+
+static bool mt8590_ulp_can_enter(void)
+{
+	u32 pwr, why = 0;
+
+	if (!ulp || !READ_ONCE(lp_audio.playing) || !READ_ONCE(cpu_dormant) ||
+	    !cmsys || !pericfg || !infracfg || !gicd)
+		return false;
+
+	pwr = spm_r(SPM_PWR_STATUS) | spm_r(SPM_PWR_STATUS_S);
+	if (num_online_cpus() > 1 || (pwr & PWR_STA_CPU123))
+		why |= ULP_NO_CPU;
+	if (pwr & PWR_STA_CONN)
+		why |= ULP_NO_CONN;
+	if (pwr & PWR_STA_DISP)
+		why |= ULP_NO_DISP;
+	if (~readl(pericfg + PERI_PDN0_STA) & PERI0_ULP_OFF &
+	    ~(ulp_skip_usb ? PERI0_USB0 : 0))
+		why |= ULP_NO_PERI0;
+	if (~readl(pericfg + PERI_PDN1_STA) & PERI1_ULP_OFF)
+		why |= ULP_NO_PERI1;
+	if (~readl(infracfg + INFRA_PDN_STA) & INFRA_ULP_OFF)
+		why |= ULP_NO_INFRA;
+
+	ulp_why = why;
+	return !why;
+}
+
+/*
+ * As the vendor's mt_irq_mask_all(): only the SPM's interrupt may end the
+ * WFI. Another one would end it while the SPM goes on with the sleep (Vproc
+ * down, the bus on the crystal) under a running CPU, which then hangs.
+ */
+static u32 gic_enabled[GICD_SPI_WORDS + 1];
+
+static void mt8590_ulp_mask_gic(void)
+{
+	unsigned int i, words;
+
+	words = min_t(unsigned int, readl(gicd + GICD_TYPER) & 0x1f,
+		      GICD_SPI_WORDS);
+	/* word 0, this CPU's own, too: its timer is still armed */
+	for (i = 0; i <= words; i++) {
+		gic_enabled[i] = readl(gicd + GICD_ISENABLER(i));
+		writel(~0, gicd + GICD_ICENABLER(i));
+	}
+	writel(BIT(SPM_GIC_IRQ % 32), gicd + GICD_ISENABLER(SPM_GIC_IRQ / 32));
+}
+
+static void mt8590_ulp_unmask_gic(void)
+{
+	unsigned int i, words;
+
+	words = min_t(unsigned int, readl(gicd + GICD_TYPER) & 0x1f,
+		      GICD_SPI_WORDS);
+	for (i = 0; i <= words; i++) {
+		writel(~gic_enabled[i], gicd + GICD_ICENABLER(i));
+		writel(gic_enabled[i], gicd + GICD_ISENABLER(i));
+	}
+}
+
+static void mt8590_ulp_restore_clocks(void)
+{
+	/* what the CM4 may have switched while the A7s were off */
+	if (!(readl(apmixed + UNIVPLL_CON0) & UNIVPLL_EN)) {
+		writel(readl(apmixed + UNIVPLL_PWR_CON0) | PLL_PWR_ON,
+		       apmixed + UNIVPLL_PWR_CON0);
+		udelay(1);
+		writel(readl(apmixed + UNIVPLL_PWR_CON0) & ~PLL_ISO_EN,
+		       apmixed + UNIVPLL_PWR_CON0);
+		writel(readl(apmixed + UNIVPLL_CON0) | UNIVPLL_EN,
+		       apmixed + UNIVPLL_CON0);
+		udelay(20);
+		writel(readl(apmixed + UNIVPLL_CON0) | UNIVPLL_OUT_EN,
+		       apmixed + UNIVPLL_CON0);
+	}
+	if ((readl(topck + CLK_CFG_0) & CLK_AXI_SEL) != CLK_AXI_SEL_SYSPLL1_D2)
+		writel((readl(topck + CLK_CFG_0) & ~CLK_AXI_SEL) |
+		       CLK_AXI_SEL_SYSPLL1_D2, topck + CLK_CFG_0);
+	if (!(readl(topck + CLK_SCP_CFG_1) & BIT(0)))
+		writel(readl(topck + CLK_SCP_CFG_1) | BIT(0),
+		       topck + CLK_SCP_CFG_1);
+	/* the CM4 runs from the crystal */
+	if (readl(topck + CLK_CFG_14) & CLK_CMSYS_SEL)
+		writel(readl(topck + CLK_CFG_14) & ~CLK_CMSYS_SEL,
+		       topck + CLK_CFG_14);
+}
+
+/* called with interrupts off, CPU0 the only one online */
+static bool mt8590_ultra_dpidle(void)
+{
+	int (*dormant)(int mode) = READ_ONCE(cpu_dormant);
+	u32 con0, con1, clk, src_req;
+	bool off;
+	int i, ret;
+
+	if (mt8590_irq_pending())
+		return false;
+	if (cpu_pm_enter())
+		return false;
+	if (cpu_cluster_pm_enter()) {
+		cpu_pm_exit();
+		return false;
+	}
+
+	spin_lock(&spm_lock);
+	/* nothing may print from here on: printk raises a self-IPI */
+	if (!lp_audio.playing || mt8590_irq_pending()) {
+		spin_unlock(&spm_lock);
+		cpu_cluster_pm_exit();
+		cpu_pm_exit();
+		return false;
+	}
+
+	mt8590_ulp_mask_gic();
+	/* as the vendor: clear src_req[0] before deep idle */
+	src_req = spm_r(SPM_PCM_SRC_REQ);
+	spm_w(SPM_PCM_SRC_REQ, 0);
+	spm_w(SPM_CLK_SETTLE, SPM_SYSCLK_SETTLE);
+	spm_w(SPM_PCM_CON0, SPM_KEY | CON0_PCM_SW_RESET);
+	spm_w(SPM_PCM_CON0, SPM_KEY);
+	spm_w(SPM_PCM_CON0, SPM_KEY | CON0_IM_SLEEP_DVS);
+	con1 = spm_r(SPM_PCM_CON1) & (CON1_PCM_WDT_WAKE_MODE | CON1_PCM_WDT_EN);
+	spm_w(SPM_PCM_CON1, con1 | SPM_KEY | CON1_SPM_SRAM_ISO_B |
+	      CON1_SPM_SRAM_SLP_B | CON1_IM_NONRP_EN | CON1_MIF_APBEN);
+	/* the CM4 is told through here that the A7s are going */
+	writel(1, cmsys + CMSYS_DPIDLE_FLAG);
+	spm_w(SPM_PCM_IM_PTR, __pa_symbol(pcm_ultra_dpidle));
+	spm_w(SPM_PCM_IM_LEN, ARRAY_SIZE(pcm_ultra_dpidle) - 1);
+	con0 = spm_r(SPM_PCM_CON0) & ~(CON0_IM_KICK | CON0_PCM_KICK);
+	spm_w(SPM_PCM_CON0, con0 | SPM_KEY | CON0_IM_KICK);
+	spm_w(SPM_PCM_CON0, con0 | SPM_KEY);
+
+	spm_uart_to_sleep();
+
+	spm_w(SPM_PCM_REG_DATA_INI, spm_r(SPM_POWER_ON_VAL0));
+	spm_w(SPM_PCM_PWR_IO_EN, PCM_RF_SYNC_R0);
+	spm_w(SPM_PCM_PWR_IO_EN, 0);
+	spm_w(SPM_PCM_REG_DATA_INI, spm_r(SPM_POWER_ON_VAL1));
+	spm_w(SPM_PCM_PWR_IO_EN, PCM_RF_SYNC_R7);
+	spm_w(SPM_PCM_PWR_IO_EN, 0);
+	spm_w(SPM_PCM_REG_DATA_INI, 0);
+
+	for (i = 0; i < ARRAY_SIZE(pcm_ultra_dpidle_vec); i++)
+		spm_w(SPM_PCM_EVENT_VECTOR(i), pcm_ultra_dpidle_vec[i]);
+	for (; i < 8; i++)
+		spm_w(SPM_PCM_EVENT_VECTOR(i), 0);
+
+	/* deep idle level 1 (AXI on 26 MHz) */
+	spm_w(SPM_APMCU_PWRCTL, BIT(7));
+	spm_w(SPM_AP_STANBY_CON, 0x2 << 19 | BIT(4));	/* CONN, reduce AND */
+	for (i = 0; i < 4; i++)
+		spm_w(SPM_CORE_WFI_SEL(i), 1);
+
+	spm_w(SPM_PCM_TIMER_VAL, PCM_TIMER_MAX);
+	spm_w(SPM_PCM_CON1, (spm_r(SPM_PCM_CON1) | SPM_KEY) &
+	      ~CON1_PCM_TIMER_EN);
+	/* through the TEE the CONN wake fires at once, as in suspend */
+	spm_w(SPM_SLEEP_WAKEUP_EVENT_MASK, ~(WAKE_SRC_ULTRA_DP & ~WAKE_SRC_CONN));
+	spm_w(SPM_SLEEP_ISR_MASK,
+	      (spm_r(SPM_SLEEP_ISR_MASK) & ISR_TWAM) | ISRM_PCM_IRQ_AUX);
+
+	/* CPU powered down, INFRA/DDRPHY kept */
+	clk = spm_r(SPM_CLK_CON) & ~(CC_DISABLE_DORM_PWR | CC_DISABLE_INFRA_PWR);
+	spm_w(SPM_CLK_CON, clk | CC_DISABLE_INFRA_PWR | CC_LOCK_INFRA_DCM);
+	spm_w(SPM_PCM_MAS_PAUSE_MASK, 0xffffffff);
+	spm_w(SPM_PCM_PWR_IO_EN, PCM_PWRIO_EN_R0 | PCM_PWRIO_EN_R7);
+	spm_w(SPM_CLK_CON, spm_r(SPM_CLK_CON) | CC_SRCLKENA_MASK);
+	con0 = spm_r(SPM_PCM_CON0) & ~(CON0_IM_KICK | CON0_PCM_KICK);
+	spm_w(SPM_PCM_CON0, con0 | SPM_KEY | CON0_PCM_KICK);
+	spm_w(SPM_PCM_CON0, con0 | SPM_KEY);
+
+	lp_audio.set_mode(lp_audio.data, true);
+
+	wdt_sleep();
+	dsb();
+	ct_cpuidle_enter();
+	pdn_mode = MT8590_DORMANT_MODE;
+	ret = cpu_suspend((unsigned long)dormant, mt8590_cpu_pdn_finish);
+	pdn_mode = MT8590_SHUTDOWN_MODE;
+	off = !ret;
+	if (off)
+		mt8590_errata_802022();
+	ct_cpuidle_exit();
+	wdt_wake();
+
+	lp_audio.set_mode(lp_audio.data, false);
+
+	ulp_last_wake = spm_r(SPM_PCM_REG9_DATA);
+	/* the cable is back: USB is in use again */
+	if (ulp_last_wake & (WAKE_SRC_USB_CD | WAKE_SRC_USB_PDN))
+		ulp_skip_usb = false;
+
+	spm_w(SPM_POWER_ON_VAL1, spm_r(SPM_POWER_ON_VAL1) & ~R7_UART_CLK_OFF_REQ);
+	spm_w(SPM_CLK_CON, spm_r(SPM_CLK_CON) & ~CC_SRCLKENA_MASK);
+	spm_w(SPM_PCM_PWR_IO_EN, 0);
+	spm_w(SPM_CLK_CON, spm_r(SPM_CLK_CON) & ~CC_LOCK_INFRA_DCM);
+	spm_w(SPM_PCM_CON1, SPM_KEY | (spm_r(SPM_PCM_CON1) & ~CON1_PCM_TIMER_EN));
+	spm_w(SPM_SLEEP_CPU_WAKEUP_EVENT, 0);
+	spm_w(SPM_SLEEP_WAKEUP_EVENT_MASK, ~WAKE_SRC_THERM);
+	spm_w(SPM_SLEEP_ISR_MASK, spm_r(SPM_SLEEP_ISR_MASK) | ISRM_ALL_EXC_TWAM);
+	spm_w(SPM_SLEEP_ISR_STATUS, ISR_PCM_RETURN);
+	spm_w(SPM_PCM_SW_INT_CLEAR, BIT(0));
+	spm_w(SPM_PCM_SRC_REQ, src_req);
+	mt8590_ulp_restore_clocks();
+	if (dcm)
+		mt8590_dcm_cpu();
+	mt8590_ulp_unmask_gic();
+	spin_unlock(&spm_lock);
+
+	cpu_cluster_pm_exit();
+	cpu_pm_exit();
+
+	ulp_entries++;
+	if (off)
+		ulp_cpu_off++;
+	return true;
+}
+
+static int mt8590_ulp_idle_enter(struct cpuidle_device *dev,
+				 struct cpuidle_driver *drv, int index)
+{
+	if (mt8590_ulp_can_enter() && mt8590_ultra_dpidle())
+		return index;
+
+	if (ulp && READ_ONCE(lp_audio.playing))
+		ulp_blocked++;
+	/* the next state down; this state keeps RCU going itself */
+	ct_cpuidle_enter();
+	index = mt8590_slow_idle_enter(dev, drv, index - 1);
+	ct_cpuidle_exit();
+	return index;
+}
+
 static const struct platform_suspend_ops mt8590_pm_ops = {
 	.valid = suspend_valid_only_mem,
 	.enter = mt8590_pm_enter,
@@ -747,7 +1243,9 @@ static int __init mt8590_pm_init(void)
 	}
 
 	wdt = ioremap(TOPRGU_BASE, 0x100);
-	topck = ioremap(TOPCKGEN_BASE, 0x100);
+	topck = ioremap(TOPCKGEN_BASE, 0x300);
+	cmsys = ioremap(CMSYS_BASE, 0x100);
+	gicd = ioremap(GICD_BASE, 0x1000);
 	apmixed = ioremap(APMIXED_BASE, 0x400);
 	infracfg = ioremap(INFRACFG_AO_BASE, 0x100);
 	pericfg = ioremap(PERICFG_BASE, 0x100);
