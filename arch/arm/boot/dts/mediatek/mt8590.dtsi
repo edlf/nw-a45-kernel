@@ -526,8 +526,9 @@
 			      <0x112a0000 0x20000>;
 			reg-names = "cmsys", "code", "share", "afe-sram";
 			clocks = <&topckgen CLK_TOP_CMSYS_SEL>, <&clk26m>,
-				 <&pericfg CLK_PERI_AP_DMA>;
-			clock-names = "cm4", "26m", "apdma";
+				 <&pericfg CLK_PERI_AP_DMA>,
+				 <&topckgen CLK_TOP_AUDINTBUS_SEL>;
+			clock-names = "cm4", "26m", "apdma", "intbus";
 			status = "disabled";
 		};
 
