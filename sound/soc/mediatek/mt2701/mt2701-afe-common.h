@@ -99,6 +99,7 @@ struct mt2701_afe_private {
 	bool mrg_enable[MTK_STREAM_NUM];
 
 	const struct mt2701_soc_variants *soc;
+	struct mt8590_lp *lp;	/* the CM4's low-power playback, if any */
 	struct mt2701_i2s_path i2s_path[];
 };
 
