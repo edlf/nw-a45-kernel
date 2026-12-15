@@ -391,6 +391,14 @@ static void cxd3778gf_unmute(struct cxd3778gf *cxd)
 	if (!cxd->have_vol)
 		return;
 
+	/*
+	 * The S-Master gain (PHV) comes up from 0 here. At zero cross,
+	 * each channel would wait for its own next crossing, and after the
+	 * amplifier powers up (out of sleep, say) one side starts audibly
+	 * late: let this step through at once, then go back to zero cross,
+	 * which keeps later volume changes free of clicks.
+	 */
+	cxd_m(cxd, CXD_PHV_CTRL0, 0x00, 0x80);
 	cxd_m(cxd, CXD_NS_PMUTE, 0x00, 0x80);
 	cxd_w(cxd, CXD_LINEOUT_VOL, row[ROW_LINEOUT]);
 	cxd_w(cxd, CXD_PHV_L, row[ROW_HPOUT]);
@@ -399,6 +407,7 @@ static void cxd3778gf_unmute(struct cxd3778gf *cxd)
 	gpiod_set_value_cansleep(cxd->mute, 0);
 	msleep(30);
 	cxd3778gf_apply_volume(cxd);
+	cxd_m(cxd, CXD_PHV_CTRL0, 0x80, 0x80);
 }
 
 /* the S-Master headphone amplifier: charge pump, reference, then driver */
