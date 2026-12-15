@@ -30,6 +30,7 @@ struct of_serial_info {
 	int type;
 	int line;
 	struct notifier_block clk_notifier;
+	bool clk_gated;
 };
 
 /* Nuvoton NPCM timeout register */
@@ -114,6 +115,27 @@ static int lpc32xx_handle_irq(struct uart_port *port)
 	serial8250_handle_irq_locked(port, iir);
 
 	return 1;
+}
+
+/*
+ * MediaTek BTIF: its user (the connectivity driver, through serdev) opens
+ * it only while Bluetooth or WiFi is up. Gate its clock while it is closed,
+ * as the SoC's deepest idle state needs it off.
+ */
+static void mtk_btif_pm(struct uart_port *port, unsigned int state,
+			unsigned int old)
+{
+	struct of_serial_info *info = dev_get_drvdata(port->dev);
+
+	if (state == UART_PM_STATE_ON && info && info->clk_gated) {
+		clk_prepare_enable(info->clk);
+		info->clk_gated = false;
+	}
+	serial8250_do_pm(port, state, old);
+	if (state == UART_PM_STATE_OFF && info && !info->clk_gated) {
+		clk_disable_unprepare(info->clk);
+		info->clk_gated = true;
+	}
 }
 
 /*
@@ -222,6 +244,10 @@ static int of_platform_serial_setup(struct platform_device *ofdev,
 	case PORT_LPC3220:
 		port->handle_irq = lpc32xx_handle_irq;
 		break;
+	case PORT_MTK_BTIF:
+		if (info->clk)
+			port->pm = mtk_btif_pm;
+		break;
 	default:
 		/* Nothing to do */
 		ret = 0;
@@ -292,13 +318,14 @@ static int of_platform_serial_probe(struct platform_device *ofdev)
 			&port8250.overrun_backoff_time_ms) != 0)
 		port8250.overrun_backoff_time_ms = 0;
 
+	/* the port's pm hook needs it as the port is registered */
+	platform_set_drvdata(ofdev, info);
 	ret = serial8250_register_8250_port(&port8250);
 	if (ret < 0)
 		goto err_dispose;
 
 	info->type = port_type;
 	info->line = ret;
-	platform_set_drvdata(ofdev, info);
 
 	if (info->clk) {
 		info->clk_notifier.notifier_call = of_platform_serial_clk_notifier_cb;
@@ -331,6 +358,9 @@ static void of_platform_serial_remove(struct platform_device *ofdev)
 		clk_notifier_unregister(info->clk, &info->clk_notifier);
 
 	serial8250_unregister_port(info->line);
+	/* devm disables it once more */
+	if (info->clk_gated)
+		clk_prepare_enable(info->clk);
 
 	reset_control_assert(info->rst);
 	pm_runtime_put_sync(&ofdev->dev);
@@ -349,7 +379,8 @@ static int of_serial_suspend(struct device *dev)
 
 	if (!uart_console(port) || console_suspend_enabled) {
 		pm_runtime_put_sync(dev);
-		clk_disable_unprepare(info->clk);
+		if (!info->clk_gated)
+			clk_disable_unprepare(info->clk);
 		clk_disable_unprepare(info->bus_clk);
 	}
 	return 0;
@@ -364,7 +395,8 @@ static int of_serial_resume(struct device *dev)
 	if (!uart_console(port) || console_suspend_enabled) {
 		pm_runtime_get_sync(dev);
 		clk_prepare_enable(info->bus_clk);
-		clk_prepare_enable(info->clk);
+		if (!info->clk_gated)
+			clk_prepare_enable(info->clk);
 	}
 
 	serial8250_resume_port(info->line);
