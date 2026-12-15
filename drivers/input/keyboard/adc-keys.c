@@ -5,16 +5,20 @@
  * Copyright (c) 2016 Alexandre Belloni
  */
 
+#include <linux/devm-helpers.h>
 #include <linux/err.h>
 #include <linux/iio/consumer.h>
 #include <linux/iio/types.h>
 #include <linux/input.h>
+#include <linux/interrupt.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 
 struct adc_keys_button {
 	u32 voltage;
@@ -27,7 +31,19 @@ struct adc_keys_state {
 	u32 last_key;
 	u32 keyup_voltage;
 	const struct adc_keys_button *map;
+
+	/*
+	 * With a press interrupt the ladder is read only from a press until
+	 * its release, instead of polled for as long as the device is open.
+	 */
+	struct input_dev *input;
+	struct delayed_work work;
+	unsigned long poll_jiffies;
+	unsigned int settle;	/* polls left that may still see the press */
 };
+
+/* Polls after a press interrupt that may find the ladder not yet settled */
+#define ADC_KEYS_IRQ_SETTLE_POLLS	3
 
 static void adc_keys_poll(struct input_dev *input)
 {
@@ -61,6 +77,51 @@ static void adc_keys_poll(struct input_dev *input)
 
 	input_sync(input);
 	st->last_key = keycode;
+}
+
+static void adc_keys_work(struct work_struct *work)
+{
+	struct adc_keys_state *st = container_of(to_delayed_work(work),
+						 struct adc_keys_state, work);
+
+	adc_keys_poll(st->input);
+
+	if (st->last_key)
+		st->settle = 0;
+	else if (st->settle)
+		st->settle--;
+
+	if (st->last_key || st->settle)
+		schedule_delayed_work(&st->work, st->poll_jiffies);
+}
+
+static irqreturn_t adc_keys_irq(int irq, void *data)
+{
+	struct adc_keys_state *st = data;
+
+	/* The line may be shared by several ladders: each reads its own */
+	st->settle = ADC_KEYS_IRQ_SETTLE_POLLS;
+	mod_delayed_work(system_wq, &st->work, 0);
+
+	return IRQ_HANDLED;
+}
+
+static int adc_keys_open(struct input_dev *input)
+{
+	struct adc_keys_state *st = input_get_drvdata(input);
+
+	/* Whatever is held at open is picked up by one read */
+	st->settle = 1;
+	mod_delayed_work(system_wq, &st->work, 0);
+
+	return 0;
+}
+
+static void adc_keys_close(struct input_dev *input)
+{
+	struct adc_keys_state *st = input_get_drvdata(input);
+
+	cancel_delayed_work_sync(&st->work);
 }
 
 static int adc_keys_load_keymap(struct device *dev, struct adc_keys_state *st)
@@ -106,7 +167,7 @@ static int adc_keys_probe(struct platform_device *pdev)
 	struct adc_keys_state *st;
 	struct input_dev *input;
 	enum iio_chan_type type;
-	int i, value;
+	int i, value, irq;
 	int error;
 
 	st = devm_kzalloc(dev, sizeof(*st), GFP_KERNEL);
@@ -147,6 +208,7 @@ static int adc_keys_probe(struct platform_device *pdev)
 	}
 
 	input_set_drvdata(input, st);
+	st->input = input;
 
 	input->name = pdev->name;
 	input->phys = "adc-keys/input0";
@@ -164,14 +226,38 @@ static int adc_keys_probe(struct platform_device *pdev)
 		__set_bit(EV_REP, input->evbit);
 
 
-	error = input_setup_polling(input, adc_keys_poll);
-	if (error) {
-		dev_err(dev, "Unable to set up polling: %d\n", error);
-		return error;
-	}
+	irq = platform_get_irq_optional(pdev, 0);
+	if (irq == -EPROBE_DEFER)
+		return irq;
 
-	if (!device_property_read_u32(dev, "poll-interval", &value))
-		input_set_poll_interval(input, value);
+	if (irq > 0) {
+		value = 50;
+		device_property_read_u32(dev, "poll-interval", &value);
+		st->poll_jiffies = max(msecs_to_jiffies(value), 1UL);
+		error = devm_delayed_work_autocancel(dev, &st->work,
+						     adc_keys_work);
+		if (error)
+			return error;
+		input->open = adc_keys_open;
+		input->close = adc_keys_close;
+
+		error = devm_request_irq(dev, irq, adc_keys_irq, IRQF_SHARED,
+					 dev_name(dev), st);
+		if (error) {
+			dev_err(dev, "Unable to request press interrupt: %d\n",
+				error);
+			return error;
+		}
+	} else {
+		error = input_setup_polling(input, adc_keys_poll);
+		if (error) {
+			dev_err(dev, "Unable to set up polling: %d\n", error);
+			return error;
+		}
+
+		if (!device_property_read_u32(dev, "poll-interval", &value))
+			input_set_poll_interval(input, value);
+	}
 
 	error = input_register_device(input);
 	if (error) {
