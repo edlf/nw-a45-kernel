@@ -100,6 +100,8 @@ struct mt8590_lp {
 	void *code_backup;
 	struct clk *cm4_ck;
 	struct clk *apdma_ck;
+	struct clk *intbus_ck, *clk26m, *intbus_parent;
+	u32 asm_con1, top_con3;
 	struct snd_pcm_substream *substream;
 	struct platform_device *pdev;	/* the component's device */
 	spinlock_t lock;
@@ -273,6 +275,21 @@ static int mt8590_lp_open(struct snd_soc_component *component,
 		return ret;
 	}
 
+	/*
+	 * As the vendor's afe_power_mode(LOW_POWER_MODE) and its
+	 * afe_i2s_out_asrc_clock_sel(I2S1, A1SYS): the main and universal
+	 * PLLs stop while the A7s are off, so the AFE's bus goes on the
+	 * crystal and I2S-out 1's ASRC on the audio PLL's A1SYS
+	 */
+	lp->intbus_parent = clk_get_parent(lp->intbus_ck);
+	ret = clk_set_parent(lp->intbus_ck, lp->clk26m);
+	if (ret)
+		dev_warn(afe->dev, "AFE bus not on the crystal: %d\n", ret);
+	regmap_read(afe->regmap, PWR1_ASM_CON1, &lp->asm_con1);
+	regmap_read(afe->regmap, AUDIO_TOP_CON3, &lp->top_con3);
+	regmap_update_bits(afe->regmap, AUDIO_TOP_CON3, BIT(21) | BIT(20), BIT(20));
+	regmap_update_bits(afe->regmap, PWR1_ASM_CON1, 0x3 << 6, 0);
+
 	lp->substream = substream;
 	return 0;
 }
@@ -281,6 +298,15 @@ static int mt8590_lp_close(struct snd_soc_component *component,
 			   struct snd_pcm_substream *substream)
 {
 	struct mt8590_lp *lp = lp_of(component);
+
+	struct mtk_base_afe *afe = lp->afe;
+
+	regmap_update_bits(afe->regmap, PWR1_ASM_CON1, 0x3 << 6,
+			   lp->asm_con1 & (0x3 << 6));
+	regmap_update_bits(afe->regmap, AUDIO_TOP_CON3, BIT(21) | BIT(20),
+			   lp->top_con3 & (BIT(21) | BIT(20)));
+	if (lp->intbus_parent)
+		clk_set_parent(lp->intbus_ck, lp->intbus_parent);
 
 	lp->substream = NULL;
 	clk_disable_unprepare(lp->apdma_ck);
@@ -497,7 +523,10 @@ int mt8590_lp_probe(struct mtk_base_afe *afe)
 	lp->cm4_ck = devm_get_clk_from_child(dev, np, "cm4");
 	clk26m = devm_get_clk_from_child(dev, np, "26m");
 	lp->apdma_ck = devm_get_clk_from_child(dev, np, "apdma");
-	if (IS_ERR(lp->cm4_ck) || IS_ERR(clk26m) || IS_ERR(lp->apdma_ck)) {
+	lp->intbus_ck = devm_get_clk_from_child(dev, np, "intbus");
+	lp->clk26m = clk26m;
+	if (IS_ERR(lp->cm4_ck) || IS_ERR(clk26m) || IS_ERR(lp->apdma_ck) ||
+	    IS_ERR(lp->intbus_ck)) {
 		ret = dev_err_probe(dev, -EPROBE_DEFER, "CM4 clocks\n");
 		goto out_put;
 	}
