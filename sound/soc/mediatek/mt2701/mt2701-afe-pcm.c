@@ -1933,16 +1933,26 @@ static const struct of_device_id mt2701_afe_pcm_dt_match[] = {
 };
 MODULE_DEVICE_TABLE(of, mt2701_afe_pcm_dt_match);
 
+/*
+ * The block is usually runtime active, and what enabling it sets up (the
+ * AFE on, the ASRC clocks, the A1SYS timing) is not written again until it
+ * runtime resumes: lost if the block loses power in system suspend (on
+ * MT8590 when the SPM powers INFRA down). Take it through runtime suspend
+ * and resume around system suspend.
+ */
 static int mt2701_afe_suspend(struct device *dev)
 {
 	mt8590_lp_suspend(dev_get_drvdata(dev));
-	return 0;
+	return pm_runtime_force_suspend(dev);
 }
 
 static int mt2701_afe_resume(struct device *dev)
 {
+	int ret;
+
+	ret = pm_runtime_force_resume(dev);
 	mt8590_lp_resume(dev_get_drvdata(dev));
-	return 0;
+	return ret;
 }
 
 static const struct dev_pm_ops mt2701_afe_pm_ops = {
