@@ -682,6 +682,14 @@
 			clocks = <&topckgen CLK_TOP_MMPLL>,
 				 <&g3dsys CLK_G3DSYS_CORE>;
 			clock-names = "bus", "core";
+			/*
+			 * Nothing else picks the GPU clock: left alone, mfg_sel
+			 * stays on its reset parent, the 26 MHz crystal. Sony's
+			 * Mali driver uses univpll_d3 (416 MHz); univpll is
+			 * always on anyway.
+			 */
+			assigned-clocks = <&topckgen CLK_TOP_MFG_SEL>;
+			assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_D3>;
 			power-domains = <&scpsys MT2701_POWER_DOMAIN_MFG>;
 			resets = <&g3dsys MT2701_G3DSYS_CORE_RST>;
 		};
