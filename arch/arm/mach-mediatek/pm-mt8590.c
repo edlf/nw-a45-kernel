@@ -587,6 +587,14 @@ module_param(wdt_guard, bool, 0644);
 static bool cpu_pdn = true;
 module_param(cpu_pdn, bool, 0644);
 
+/*
+ * Let the SPM power INFRA and the DDR PHY down too, with the CPU (the
+ * vendor's infra_pdn, on in the stock A45 firmware). What sits on INFRA
+ * loses its registers: its drivers set them up again on resume.
+ */
+static bool infra_pdn = true;
+module_param(infra_pdn, bool, 0644);
+
 /* debug: go through the TEE, but keep the CPU powered */
 static bool pdn_keep_power;
 module_param(pdn_keep_power, bool, 0644);
@@ -850,11 +858,13 @@ static int mt8590_pm_enter(suspend_state_t state)
 
 	lp_setting_before();
 
-	/* keep INFRA/DDRPHY (and unless cpu_pdn, the CPU) powered */
+	/* keep INFRA/DDRPHY (unless infra_pdn) and the CPU (unless pdn) powered */
 	clk = spm_r(SPM_CLK_CON) & ~(CC_DISABLE_DORM_PWR | CC_DISABLE_INFRA_PWR);
 	if (!pdn || pdn_keep_power)
 		clk |= CC_DISABLE_DORM_PWR;
-	spm_w(SPM_CLK_CON, clk | CC_DISABLE_INFRA_PWR | CC_LOCK_INFRA_DCM);
+	if (!(pdn && infra_pdn))
+		clk |= CC_DISABLE_INFRA_PWR;
+	spm_w(SPM_CLK_CON, clk | CC_LOCK_INFRA_DCM);
 	spm_w(SPM_PCM_MAS_PAUSE_MASK, 0xffffffff);
 	spm_w(SPM_PCM_PWR_IO_EN, PCM_PWRIO_EN_R0 | PCM_PWRIO_EN_R7);
 	spm_w(SPM_CLK_CON, spm_r(SPM_CLK_CON) | CC_SRCLKENA_MASK);
