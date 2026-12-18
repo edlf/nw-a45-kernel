@@ -9,6 +9,8 @@
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/regmap.h>
+#include <linux/mfd/syscon.h>
 
 #include "clk-mtk.h"
 #include "clk-gate.h"
@@ -136,6 +138,51 @@ static const struct of_device_id of_match_clk_mt2701_aud[] = {
 };
 MODULE_DEVICE_TABLE(of, of_match_clk_mt2701_aud);
 
+/*
+ * The gate registers lose their contents when the block loses power in
+ * system suspend (on MT8590 when the SPM powers INFRA down), and the
+ * clock framework would go on believing its gates as it left them:
+ * the next access to a block it thinks open, but whose gate came back
+ * closed, hangs the bus. Put them back as they were.
+ */
+static const unsigned int aud_cg_ofs[] = { 0x0, 0x10, 0x14, 0x634 };
+
+/* one audsys; the driver data is the clock provider's */
+static struct {
+	struct regmap *regmap;
+	u32 cg[ARRAY_SIZE(aud_cg_ofs)];
+} aud_pm;
+
+static int clk_mt2701_aud_suspend(struct device *dev)
+{
+	struct regmap *regmap = aud_pm.regmap;
+	int i;
+
+	if (IS_ERR_OR_NULL(regmap))
+		return 0;
+	for (i = 0; i < ARRAY_SIZE(aud_cg_ofs); i++)
+		regmap_read(regmap, aud_cg_ofs[i], &aud_pm.cg[i]);
+	return 0;
+}
+
+static int clk_mt2701_aud_resume(struct device *dev)
+{
+	struct regmap *regmap = aud_pm.regmap;
+	int i;
+
+	if (IS_ERR_OR_NULL(regmap))
+		return 0;
+	for (i = 0; i < ARRAY_SIZE(aud_cg_ofs); i++)
+		regmap_write(regmap, aud_cg_ofs[i], aud_pm.cg[i]);
+	return 0;
+}
+
+/* around everything else: the audio devices below suspend first */
+static const struct dev_pm_ops clk_mt2701_aud_pm_ops = {
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(clk_mt2701_aud_suspend,
+				  clk_mt2701_aud_resume)
+};
+
 static int clk_mt2701_aud_probe(struct platform_device *pdev)
 {
 	int r;
@@ -148,6 +195,8 @@ static int clk_mt2701_aud_probe(struct platform_device *pdev)
 
 		return r;
 	}
+
+	aud_pm.regmap = device_node_to_regmap(pdev->dev.of_node);
 
 	r = devm_of_platform_populate(&pdev->dev);
 	if (r)
@@ -172,6 +221,7 @@ static struct platform_driver clk_mt2701_aud_drv = {
 	.driver = {
 		.name = "clk-mt2701-aud",
 		.of_match_table = of_match_clk_mt2701_aud,
+		.pm = pm_sleep_ptr(&clk_mt2701_aud_pm_ops),
 	},
 };
 module_platform_driver(clk_mt2701_aud_drv);
