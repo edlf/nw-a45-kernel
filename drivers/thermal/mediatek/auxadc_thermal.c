@@ -348,6 +348,10 @@ struct mtk_thermal {
 	struct mtk_thermal_bank banks[MAX_NUM_ZONES];
 
 	int (*raw_to_mcelsius)(struct mtk_thermal *mt, int sensno, s32 raw);
+
+	/* to set the controller up again after it lost power in suspend */
+	void __iomem *apmixed_base, *auxadc_base;
+	u64 apmixed_phys_base, auxadc_phys_base;
 };
 
 /* MT8183 thermal sensor data */
@@ -1191,9 +1195,39 @@ static void mtk_thermal_release_periodic_ts(struct mtk_thermal *mt,
 	writel((tmp & (~0x10e)), mt->thermal_base + TEMP_MSRCTL1);
 }
 
+static void mtk_thermal_hw_init(struct mtk_thermal *mt)
+{
+	int ctrl_id, i;
+
+	mtk_thermal_turn_on_buffer(mt, mt->apmixed_base);
+
+	if (mt->conf->version != MTK_THERMAL_V1)
+		mtk_thermal_release_periodic_ts(mt, mt->auxadc_base);
+
+	for (ctrl_id = 0; ctrl_id < mt->conf->num_controller ; ctrl_id++)
+		for (i = 0; i < mt->conf->num_banks; i++)
+			mtk_thermal_init_bank(mt, i, mt->apmixed_phys_base,
+					      mt->auxadc_phys_base, ctrl_id);
+}
+
+/*
+ * The controller can lose its setup in system suspend (on MT8590 when
+ * the SPM powers INFRA down): set it up again, or every reading after is
+ * out of range.
+ */
+static int mtk_thermal_resume(struct device *dev)
+{
+	struct mtk_thermal *mt = dev_get_drvdata(dev);
+
+	mtk_thermal_hw_init(mt);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mtk_thermal_pm_ops, NULL, mtk_thermal_resume);
+
 static int mtk_thermal_probe(struct platform_device *pdev)
 {
-	int ret, i, ctrl_id;
+	int ret;
 	struct device_node *auxadc, *apmixedsys, *np = pdev->dev.of_node;
 	struct mtk_thermal *mt;
 	u64 auxadc_phys_base, apmixed_phys_base;
@@ -1268,10 +1302,13 @@ static int mtk_thermal_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	mtk_thermal_turn_on_buffer(mt, apmixed_base);
+	mt->apmixed_base = apmixed_base;
+	mt->auxadc_base = auxadc_base;
+	mt->apmixed_phys_base = apmixed_phys_base;
+	mt->auxadc_phys_base = auxadc_phys_base;
+	platform_set_drvdata(pdev, mt);
 
-	if (mt->conf->version != MTK_THERMAL_V1)
-		mtk_thermal_release_periodic_ts(mt, auxadc_base);
+	mtk_thermal_hw_init(mt);
 
 	if (mt->conf->version == MTK_THERMAL_V1)
 		mt->raw_to_mcelsius = raw_to_mcelsius_v1;
@@ -1279,11 +1316,6 @@ static int mtk_thermal_probe(struct platform_device *pdev)
 		mt->raw_to_mcelsius = raw_to_mcelsius_v2;
 	else
 		mt->raw_to_mcelsius = raw_to_mcelsius_v3;
-
-	for (ctrl_id = 0; ctrl_id < mt->conf->num_controller ; ctrl_id++)
-		for (i = 0; i < mt->conf->num_banks; i++)
-			mtk_thermal_init_bank(mt, i, apmixed_phys_base,
-					      auxadc_phys_base, ctrl_id);
 
 	tzdev = devm_thermal_of_zone_register(&pdev->dev, 0, mt,
 					      &mtk_thermal_ops);
@@ -1302,6 +1334,7 @@ static struct platform_driver mtk_thermal_driver = {
 	.driver = {
 		.name = "mtk-thermal",
 		.of_match_table = mtk_thermal_of_match,
+		.pm = pm_sleep_ptr(&mtk_thermal_pm_ops),
 	},
 };
 
