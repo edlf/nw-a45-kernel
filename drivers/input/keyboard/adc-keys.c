@@ -16,6 +16,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_qos.h>
 #include <linux/property.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
@@ -41,6 +42,8 @@ struct adc_keys_state {
 	unsigned long poll_jiffies;
 	unsigned int settle;	/* polls left that may still see the press */
 	int candidate;		/* a change read once, to be confirmed */
+	struct pm_qos_request qos;
+	bool qos_held;
 };
 
 /* Polls after a press interrupt that may find the ladder not yet settled */
@@ -51,6 +54,23 @@ struct adc_keys_state {
  * once a second read this much later agrees.
  */
 #define ADC_KEYS_DEBOUNCE_MS		20
+/*
+ * From a press until its release is reported, idle states that take longer
+ * than this to leave are kept off. The deepest ones may stop the CPU's
+ * timers until something else wakes it, and with them the reads that see
+ * the key confirmed and let go: a tap would then be reported as held for
+ * as long as the CPU slept, half a second and more.
+ */
+#define ADC_KEYS_QOS_US			1000
+
+static void adc_keys_hold_cpu(struct adc_keys_state *st, bool hold)
+{
+	if (hold == st->qos_held)
+		return;
+	st->qos_held = hold;
+	cpu_latency_qos_update_request(&st->qos, hold ? ADC_KEYS_QOS_US :
+				       PM_QOS_DEFAULT_VALUE);
+}
 
 static int adc_keys_read(struct adc_keys_state *st)
 {
@@ -103,8 +123,10 @@ static void adc_keys_work(struct work_struct *work)
 {
 	struct adc_keys_state *st = container_of(to_delayed_work(work),
 						 struct adc_keys_state, work);
-	int keycode = adc_keys_read(st);
+	int keycode;
 
+	adc_keys_hold_cpu(st, true);
+	keycode = adc_keys_read(st);
 	if (keycode != st->last_key) {
 		if (keycode != st->candidate) {
 			st->candidate = keycode;
@@ -123,6 +145,8 @@ static void adc_keys_work(struct work_struct *work)
 
 	if (st->last_key || st->settle)
 		schedule_delayed_work(&st->work, st->poll_jiffies);
+	else
+		adc_keys_hold_cpu(st, false);
 }
 
 static irqreturn_t adc_keys_irq(int irq, void *data)
@@ -152,6 +176,14 @@ static void adc_keys_close(struct input_dev *input)
 	struct adc_keys_state *st = input_get_drvdata(input);
 
 	cancel_delayed_work_sync(&st->work);
+	adc_keys_hold_cpu(st, false);
+}
+
+static void adc_keys_remove_qos(void *data)
+{
+	struct adc_keys_state *st = data;
+
+	cpu_latency_qos_remove_request(&st->qos);
 }
 
 static int adc_keys_load_keymap(struct device *dev, struct adc_keys_state *st)
@@ -264,6 +296,11 @@ static int adc_keys_probe(struct platform_device *pdev)
 		value = 50;
 		device_property_read_u32(dev, "poll-interval", &value);
 		st->poll_jiffies = max(msecs_to_jiffies(value), 1UL);
+		/* released after the work is cancelled: added before it */
+		cpu_latency_qos_add_request(&st->qos, PM_QOS_DEFAULT_VALUE);
+		error = devm_add_action_or_reset(dev, adc_keys_remove_qos, st);
+		if (error)
+			return error;
 		error = devm_delayed_work_autocancel(dev, &st->work,
 						     adc_keys_work);
 		if (error)
