@@ -1047,6 +1047,16 @@ static const struct scp_soc_data mt2701_data = {
  * controller among others and the vendor kernel never turns it off. The
  * display does not come back once DISP has been off in system suspend.
  */
+/*
+ * The GPU (MFG) reaches DRAM through the multimedia SMI, which is in DISP:
+ * Sony's Mali driver ungates the SMI with the GPU clock. With the screen
+ * off and DISP down, the GPU's MMU cannot read its page table and every
+ * runtime resume fails ("gpmmu command 0 timeout"). DISP comes up first.
+ */
+static const struct scp_subdomain scp_subdomain_mt8590[] = {
+	{MT2701_POWER_DOMAIN_DISP, MT2701_POWER_DOMAIN_MFG},
+};
+
 static const struct scp_soc_data mt8590_data = {
 	.domains = scp_domain_data_mt2701,
 	.num_domains = ARRAY_SIZE(scp_domain_data_mt2701),
@@ -1057,6 +1067,8 @@ static const struct scp_soc_data mt8590_data = {
 	.bus_prot_reg_update = true,
 	.keep_boot_state = true,
 	.always_on = BIT(MT2701_POWER_DOMAIN_IFR_MSC),
+	.subdomains = scp_subdomain_mt8590,
+	.num_subdomains = ARRAY_SIZE(scp_subdomain_mt8590),
 };
 
 static const struct scp_soc_data mt2712_data = {
