@@ -15,9 +15,11 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/moduleparam.h>
+#include <linux/nmi.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
+#include <linux/sched_clock.h>
 #include <linux/soc/mediatek/mt8590-pm.h>
 #include <linux/suspend.h>
 #include <clocksource/arm_arch_timer.h>
@@ -568,8 +570,11 @@ static DEFINE_SPINLOCK(spm_lock);
 static unsigned int wake_secs;
 module_param(wake_secs, uint, 0644);
 
-/* for tests: let the watchdog reset the board if a sleep hangs */
-static bool wdt_guard;
+/*
+ * Let the watchdog reset the board if a deep idle never ends (30 s): the
+ * hangs so far left nothing behind. Deep idle only: a suspend may last.
+ */
+static bool wdt_guard = true;
 module_param(wdt_guard, bool, 0644);
 
 /*
@@ -595,7 +600,7 @@ module_param(cpu_pdn, bool, 0644);
 static bool infra_pdn = true;
 module_param(infra_pdn, bool, 0644);
 
-/* debug: go through the TEE, but keep the CPU powered */
+/* debug: go through the TEE, but keep the CPU powered (suspend, deep idle) */
 static bool pdn_keep_power;
 module_param(pdn_keep_power, bool, 0644);
 
@@ -633,12 +638,62 @@ static u32 spm_r(unsigned int reg)
 	return readl(spm + reg);
 }
 
+#define MT8590_DORMANT_MODE	2
 static int pdn_mode = MT8590_SHUTDOWN_MODE;
 static int pdn_tee_ret;
+
+/*
+ * Debug: breadcrumbs through deep idle, for after a hang. They go in the
+ * last 256 bytes of the on-chip SRAM the crash log (ramoops) has, which a
+ * watchdog reset keeps (bootargs give ramoops the rest); mt8590_pm_init()
+ * prints what the last boot left.
+ */
+#define ULP_CRUMBS_BASE		0x0010f700
+#define ULP_CRUMBS_MAGIC	0x554c5043	/* "ULPC" */
+
+enum {
+	CRUMB_DONE,		/* out of deep idle, or never in */
+	CRUMB_IN,		/* past the checks, GIC masked */
+	CRUMB_SPM,		/* SPM programmed and kicked */
+	CRUMB_CM4_TOLD,		/* LP_MODE told to the CM4 */
+	CRUMB_SUSPEND,		/* watchdog set, into cpu_suspend */
+	CRUMB_BACK,		/* out of cpu_suspend */
+	CRUMB_CM4_BACK,		/* LP_MODE back to normal */
+	CRUMB_RESTORED,		/* SPM and clocks back */
+	/* inside mt8590_cpu_pdn_finish(), between SUSPEND and BACK */
+	CRUMB_TEE = 10,		/* caches flushed, into the TEE's dormant call */
+	CRUMB_TEE_RET,		/* the TEE returned (tee_ret) */
+	CRUMB_WAIT,		/* out of coherency, waiting in WFI (loops) */
+	CRUMB_WAIT_DONE,	/* the SPM was done without powering us down */
+};
+
+struct ulp_crumbs {
+	u32 magic;
+	u32 step;
+	u32 entries;		/* deep idles begun */
+	u32 src_req;		/* at entry */
+	u32 cm4[4];		/* mt8590_lp_ops.debug at entry */
+	u32 cntpct;		/* low word at entry */
+	u32 exit_pwr;		/* PWR_STATUS out of cpu_suspend */
+	u32 exit_wake;		/* REG9 then */
+	u32 tee_ret;		/* the TEE's dormant call's return */
+	u32 loops;		/* WFI wake-ups in the wait */
+	u32 wait_pwr;		/* PWR_STATUS at the last of them */
+	u32 wait_reg13;		/* PCM_REG13 then: the SPM's state */
+};
+
+static struct ulp_crumbs __iomem *crumbs;
+
+static void crumb(u32 step)
+{
+	if (crumbs)
+		writel(step, &crumbs->step);
+}
 
 static int mt8590_cpu_pdn_finish(unsigned long arg)
 {
 	int (*dormant)(int mode) = (void *)arg;
+	bool ulp;
 
 	mtk_smp_set_resume_addr(__pa_symbol(cpu_resume_arm));
 	/*
@@ -650,7 +705,15 @@ static int mt8590_cpu_pdn_finish(unsigned long arg)
 	isb();
 	flush_cache_all();
 	asm volatile("clrex");
+	/* the crumbs below are for deep idle (dormant) only, not suspend */
+	ulp = crumbs && pdn_mode == MT8590_DORMANT_MODE;
+	if (ulp)
+		crumb(CRUMB_TEE);
 	pdn_tee_ret = dormant(pdn_mode);
+	if (ulp) {
+		writel(pdn_tee_ret, &crumbs->tee_ret);
+		crumb(CRUMB_TEE_RET);
+	}
 
 	/*
 	 * The TEE has saved its state and returns: the SPM powers the CPU
@@ -672,11 +735,20 @@ static int mt8590_cpu_pdn_finish(unsigned long arg)
 		asm volatile("mrc p15, 0, %0, c1, c0, 1" : "=r" (actlr));
 		asm volatile("mcr p15, 0, %0, c1, c0, 1" : : "r" (actlr & ~BIT(6)));
 		isb();
+		if (ulp)
+			crumb(CRUMB_WAIT);
 		while (!(spm_r(SPM_SLEEP_ISR_RAW_STA) | spm_r(SPM_SLEEP_ISR_STATUS)) &&
 		       __arch_counter_get_cntpct() < end) {
+			if (ulp) {
+				writel(readl(&crumbs->loops) + 1, &crumbs->loops);
+				writel(spm_r(SPM_PWR_STATUS), &crumbs->wait_pwr);
+				writel(spm_r(SPM_PCM_REG13_DATA), &crumbs->wait_reg13);
+			}
 			dsb();
 			wfi();
 		}
+		if (ulp)
+			crumb(CRUMB_WAIT_DONE);
 		asm volatile("mcr p15, 0, %0, c1, c0, 1" : : "r" (actlr));
 		isb();
 	}
@@ -751,14 +823,14 @@ static u32 wdt_mode, wdt_length;
  * suspend unless userspace opened it), cannot: stop it for the sleep, as
  * the vendor kernel does, or arm it as a guard for tests.
  */
-static void wdt_sleep(void)
+static void wdt_sleep(bool guard)
 {
 	if (!wdt)
 		return;
 	wdt_mode = readl(wdt + WDT_MODE);
 	wdt_length = readl(wdt + WDT_LENGTH);
 	writel(WDT_RESTART_KEY, wdt + WDT_RESTART);
-	if (wdt_guard) {
+	if (guard) {
 		writel(WDT_GUARD_LENGTH, wdt + WDT_LENGTH);
 		writel(WDT_RESTART_KEY, wdt + WDT_RESTART);
 		writel(WDT_GUARD_MODE, wdt + WDT_MODE);
@@ -874,7 +946,7 @@ static int mt8590_pm_enter(suspend_state_t state)
 	spm_w(SPM_PCM_CON0, con0 | SPM_KEY | CON0_PCM_KICK);
 	spm_w(SPM_PCM_CON0, con0 | SPM_KEY);
 
-	wdt_sleep();
+	wdt_sleep(false);
 	dsb();
 	if (pdn) {
 		pdn_ret = cpu_suspend((unsigned long)dormant,
@@ -940,6 +1012,7 @@ module_param(ulp_why, uint, 0444);
 #define ULP_NO_PERI0		BIT(3)
 #define ULP_NO_PERI1		BIT(4)
 #define ULP_NO_INFRA		BIT(5)
+#define ULP_NO_DATA		BIT(6)
 
 /*
  * For tests, with the cable out: the USB glue keeps its clocks on without
@@ -954,25 +1027,54 @@ module_param(ulp_blocked, uint, 0444);
 module_param(ulp_cpu_off, uint, 0444);
 static u32 ulp_last_wake;
 module_param(ulp_last_wake, uint, 0444);
+/* deep idle entries with the CM4 holding the DDR on (SRC_REQ[0]) */
+static unsigned int ulp_cm4_ddr;
+module_param(ulp_cm4_ddr, uint, 0444);
+/* refused: the CM4 had too little of the stream to wake the A7s for more */
+static unsigned int ulp_low;
+module_param(ulp_low, uint, 0444);
+/* exits that found the CM4's flag still up (the SPM did not lower it) */
+static unsigned int ulp_flag_left;
+module_param(ulp_flag_left, uint, 0444);
+/*
+ * Debug: deep idles that lasted over 2 s (the CM4 calls for more several
+ * times a second), and what the first of them looked like on the way out:
+ * ms asleep, SRC_REQ at entry, then at the exit SRC_REQ, PWR_STATUS,
+ * PWR_STATUS_S, PCM r13, event status, PCM debug, wake events, CM4 flag,
+ * then the CM4's DRAM wait retries (wake, sleep), the wait it is in and
+ * its mode (see mt8590_lp_ops.debug).
+ */
+static unsigned int ulp_long_n;
+module_param(ulp_long_n, uint, 0444);
+static unsigned int ulp_long[14];
+static unsigned int ulp_long_cnt = ARRAY_SIZE(ulp_long);
+module_param_array(ulp_long, uint, &ulp_long_cnt, 0444);
+
+/*
+ * Debug: the time spent in deep idle by the GPT (the clocksource) and by
+ * the arch counter (sched_clock, see mt8590_sched_clock_init()), in ns.
+ * They match if the arch counter runs on while the 26 MHz clock is off.
+ */
+static unsigned long long ulp_gpt_ns, ulp_cnt_ns;
+module_param(ulp_gpt_ns, ullong, 0444);
+module_param(ulp_cnt_ns, ullong, 0444);
 
 /* the vendor's DORMANT_MODE: the L2 keeps its power in deep idle */
-#define MT8590_DORMANT_MODE	2
 
 static struct {
 	bool playing;
-	void (*set_mode)(void *data, bool low_power);
+	const struct mt8590_lp_ops *ops;
 	void *data;
 } lp_audio;
 
-void mt8590_pm_set_lp(bool playing, void (*set_mode)(void *data, bool low_power),
-		      void *data)
+void mt8590_pm_set_lp(const struct mt8590_lp_ops *ops, void *data)
 {
 	unsigned long flags;
 
 	spin_lock_irqsave(&spm_lock, flags);
-	lp_audio.set_mode = set_mode;
+	lp_audio.ops = ops;
 	lp_audio.data = data;
-	lp_audio.playing = playing && set_mode;
+	lp_audio.playing = ops;
 	spin_unlock_irqrestore(&spm_lock, flags);
 }
 EXPORT_SYMBOL_GPL(mt8590_pm_set_lp);
@@ -1085,11 +1187,34 @@ static void mt8590_ulp_restore_clocks(void)
 		       topck + CLK_CFG_14);
 }
 
+static void __init mt8590_crumbs_init(void)
+{
+	u32 v[sizeof(struct ulp_crumbs) / 4];
+	int i;
+
+	crumbs = ioremap(ULP_CRUMBS_BASE, sizeof(*crumbs));
+	if (!crumbs)
+		return;
+	for (i = 0; i < ARRAY_SIZE(v); i++)
+		v[i] = readl((u32 __iomem *)crumbs + i);
+	if (v[0] == ULP_CRUMBS_MAGIC)
+		pr_info("mt8590-pm: last boot's deep idle: step %u of entry %u, src_req %#x, cm4 %u/%u/%u/%u, cntpct %#x, exit pwr %#x wake %#x\n",
+			v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9],
+			v[10]);
+	if (v[0] == ULP_CRUMBS_MAGIC)
+		pr_info("mt8590-pm: last boot's deep idle: tee_ret %d, wait loops %u, pwr %#x, reg13 %#x\n",
+			v[11], v[12], v[13], v[14]);
+	for (i = 0; i < ARRAY_SIZE(v); i++)
+		writel(0, (u32 __iomem *)crumbs + i);
+	writel(ULP_CRUMBS_MAGIC, &crumbs->magic);
+}
+
 /* called with interrupts off, CPU0 the only one online */
 static bool mt8590_ultra_dpidle(void)
 {
 	int (*dormant)(int mode) = READ_ONCE(cpu_dormant);
 	u32 con0, con1, clk, src_req;
+	u64 t0, c0;
 	bool off;
 	int i, ret;
 
@@ -1110,11 +1235,53 @@ static bool mt8590_ultra_dpidle(void)
 		cpu_pm_exit();
 		return false;
 	}
+	/*
+	 * The CM4 wakes the A7s only while it sees the stream run low, and it
+	 * cannot see it run out: with its copy at the application's pointer
+	 * it takes the ring for full and plays it again, without end. So go
+	 * only with enough in the ring for it to call before that.
+	 */
+	if (!lp_audio.ops->can_sleep(lp_audio.data)) {
+		ulp_why |= ULP_NO_DATA;
+		ulp_low++;
+		spin_unlock(&spm_lock);
+		cpu_cluster_pm_exit();
+		cpu_pm_exit();
+		return false;
+	}
 
 	mt8590_ulp_mask_gic();
-	/* as the vendor: clear src_req[0] before deep idle */
+	if (crumbs) {
+		u32 cm4[4] = { };
+
+		writel(readl(&crumbs->entries) + 1, &crumbs->entries);
+		if (lp_audio.ops->debug)
+			lp_audio.ops->debug(lp_audio.data, cm4);
+		for (i = 0; i < 4; i++)
+			writel(cm4[i], &crumbs->cm4[i]);
+		writel(lower_32_bits(__arch_counter_get_cntpct()),
+		       &crumbs->cntpct);
+		crumb(CRUMB_IN);
+	}
+	/*
+	 * SRC_REQ[0] is the CM4's: set while it copies the stream from DRAM
+	 * with the A7s down, it keeps the DDR on (the vendor's microcode notes
+	 * "ddrphy mtcmos can be off/on by src_req[0]"). The vendor cleared the
+	 * whole register here; with the CM4 still copying from an earlier
+	 * sleep that took its DDR away mid-copy and stalled it until the A7s
+	 * woke, but with the CM4 stalled nothing woke them: the stream looped
+	 * its last buffer until a key was pressed. Clear our bits only, with
+	 * the CM4 kept off the bus by its flag: its register accessors wait
+	 * while CMSYS+0x30 is set.
+	 */
+	writel(1, cmsys + CMSYS_DPIDLE_FLAG);
+	udelay(2);
 	src_req = spm_r(SPM_PCM_SRC_REQ);
-	spm_w(SPM_PCM_SRC_REQ, 0);
+	if (crumbs)
+		writel(src_req, &crumbs->src_req);
+	if (src_req & BIT(0))
+		ulp_cm4_ddr++;
+	spm_w(SPM_PCM_SRC_REQ, src_req & BIT(0));
 	spm_w(SPM_CLK_SETTLE, SPM_SYSCLK_SETTLE);
 	spm_w(SPM_PCM_CON0, SPM_KEY | CON0_PCM_SW_RESET);
 	spm_w(SPM_PCM_CON0, SPM_KEY);
@@ -1122,8 +1289,7 @@ static bool mt8590_ultra_dpidle(void)
 	con1 = spm_r(SPM_PCM_CON1) & (CON1_PCM_WDT_WAKE_MODE | CON1_PCM_WDT_EN);
 	spm_w(SPM_PCM_CON1, con1 | SPM_KEY | CON1_SPM_SRAM_ISO_B |
 	      CON1_SPM_SRAM_SLP_B | CON1_IM_NONRP_EN | CON1_MIF_APBEN);
-	/* the CM4 is told through here that the A7s are going */
-	writel(1, cmsys + CMSYS_DPIDLE_FLAG);
+	/* the CM4 is told through CMSYS_DPIDLE_FLAG, set above, that the A7s go */
 	spm_w(SPM_PCM_IM_PTR, __pa_symbol(pcm_ultra_dpidle));
 	spm_w(SPM_PCM_IM_LEN, ARRAY_SIZE(pcm_ultra_dpidle) - 1);
 	con0 = spm_r(SPM_PCM_CON0) & ~(CON0_IM_KICK | CON0_PCM_KICK);
@@ -1159,8 +1325,10 @@ static bool mt8590_ultra_dpidle(void)
 	spm_w(SPM_SLEEP_ISR_MASK,
 	      (spm_r(SPM_SLEEP_ISR_MASK) & ISR_TWAM) | ISRM_PCM_IRQ_AUX);
 
-	/* CPU powered down, INFRA/DDRPHY kept */
+	/* CPU powered down (unless pdn_keep_power), INFRA/DDRPHY kept */
 	clk = spm_r(SPM_CLK_CON) & ~(CC_DISABLE_DORM_PWR | CC_DISABLE_INFRA_PWR);
+	if (pdn_keep_power)
+		clk |= CC_DISABLE_DORM_PWR;
 	spm_w(SPM_CLK_CON, clk | CC_DISABLE_INFRA_PWR | CC_LOCK_INFRA_DCM);
 	spm_w(SPM_PCM_MAS_PAUSE_MASK, 0xffffffff);
 	spm_w(SPM_PCM_PWR_IO_EN, PCM_PWRIO_EN_R0 | PCM_PWRIO_EN_R7);
@@ -1168,11 +1336,16 @@ static bool mt8590_ultra_dpidle(void)
 	con0 = spm_r(SPM_PCM_CON0) & ~(CON0_IM_KICK | CON0_PCM_KICK);
 	spm_w(SPM_PCM_CON0, con0 | SPM_KEY | CON0_PCM_KICK);
 	spm_w(SPM_PCM_CON0, con0 | SPM_KEY);
+	crumb(CRUMB_SPM);
 
-	lp_audio.set_mode(lp_audio.data, true);
+	lp_audio.ops->set_mode(lp_audio.data, true);
+	crumb(CRUMB_CM4_TOLD);
 
-	wdt_sleep();
+	wdt_sleep(wdt_guard);
+	crumb(CRUMB_SUSPEND);
 	dsb();
+	t0 = ktime_get_mono_fast_ns();
+	c0 = __arch_counter_get_cntpct();
 	ct_cpuidle_enter();
 	pdn_mode = MT8590_DORMANT_MODE;
 	ret = cpu_suspend((unsigned long)dormant, mt8590_cpu_pdn_finish);
@@ -1181,9 +1354,54 @@ static bool mt8590_ultra_dpidle(void)
 	if (off)
 		mt8590_errata_802022();
 	ct_cpuidle_exit();
+	if (crumbs) {
+		writel(spm_r(SPM_PWR_STATUS), &crumbs->exit_pwr);
+		writel(spm_r(SPM_PCM_REG9_DATA), &crumbs->exit_wake);
+		crumb(CRUMB_BACK);
+	}
 	wdt_wake();
 
-	lp_audio.set_mode(lp_audio.data, false);
+	/*
+	 * No timer can wake the A7s in here, the watchdog's neither: a deep
+	 * idle the CM4 or a key ends only after a long while is not a lockup.
+	 */
+	touch_softlockup_watchdog();
+
+	t0 = ktime_get_mono_fast_ns() - t0;
+	ulp_gpt_ns += t0;
+	ulp_cnt_ns += div_u64((__arch_counter_get_cntpct() - c0) * 1000,
+			      arch_timer_get_rate() / 1000000);
+	t0 = div_u64(t0, NSEC_PER_MSEC);
+	if (t0 > 2000 && !ulp_long_n++) {
+		ulp_long[0] = t0;
+		ulp_long[1] = src_req;
+		ulp_long[2] = spm_r(SPM_PCM_SRC_REQ);
+		ulp_long[3] = spm_r(SPM_PWR_STATUS);
+		ulp_long[4] = spm_r(SPM_PWR_STATUS_S);
+		ulp_long[5] = spm_r(SPM_PCM_REG13_DATA);
+		ulp_long[6] = spm_r(SPM_PCM_EVENT_REG_STA);
+		ulp_long[7] = spm_r(SPM_PCM_REG_DATA_INI);
+		ulp_long[8] = spm_r(SPM_PCM_REG9_DATA);
+		ulp_long[9] = readl(cmsys + CMSYS_DPIDLE_FLAG);
+		if (lp_audio.ops->debug)
+			lp_audio.ops->debug(lp_audio.data, &ulp_long[10]);
+	}
+
+	/*
+	 * The microcode raises CMSYS_DPIDLE_FLAG on its way down and lowers
+	 * it on its way back up, but not on every path: woken early (a key
+	 * pressed as the A7s went) it can leave it up. The CM4 then waits in
+	 * every register access, its copy stops and the AFE plays its SRAM
+	 * over and over, until a later deep idle goes all the way through.
+	 * The SPM is done by now (cpu_suspend waits for it), so lower it.
+	 */
+	if (readl(cmsys + CMSYS_DPIDLE_FLAG)) {
+		ulp_flag_left++;
+		writel(0, cmsys + CMSYS_DPIDLE_FLAG);
+	}
+
+	lp_audio.ops->set_mode(lp_audio.data, false);
+	crumb(CRUMB_CM4_BACK);
 
 	ulp_last_wake = spm_r(SPM_PCM_REG9_DATA);
 	/* the cable is back: USB is in use again */
@@ -1200,15 +1418,19 @@ static bool mt8590_ultra_dpidle(void)
 	spm_w(SPM_SLEEP_ISR_MASK, spm_r(SPM_SLEEP_ISR_MASK) | ISRM_ALL_EXC_TWAM);
 	spm_w(SPM_SLEEP_ISR_STATUS, ISR_PCM_RETURN);
 	spm_w(SPM_PCM_SW_INT_CLEAR, BIT(0));
-	spm_w(SPM_PCM_SRC_REQ, src_req);
+	/* ours back; SRC_REQ[0] stays as the CM4 has it now */
+	spm_w(SPM_PCM_SRC_REQ, (spm_r(SPM_PCM_SRC_REQ) & BIT(0)) |
+	      (src_req & ~BIT(0)));
 	mt8590_ulp_restore_clocks();
 	if (dcm)
 		mt8590_dcm_cpu();
 	mt8590_ulp_unmask_gic();
+	crumb(CRUMB_RESTORED);
 	spin_unlock(&spm_lock);
 
 	cpu_cluster_pm_exit();
 	cpu_pm_exit();
+	crumb(CRUMB_DONE);
 
 	ulp_entries++;
 	if (off)
@@ -1236,6 +1458,28 @@ static const struct platform_suspend_ops mt8590_pm_ops = {
 	.enter = mt8590_pm_enter,
 };
 
+static u64 notrace mt8590_read_cntpct(void)
+{
+	return __arch_counter_get_cntpct();
+}
+
+/*
+ * The clocksource is the GPT (bootargs: CPU1's virtual counter is offset
+ * from CPU0's), and so was sched_clock, but its 32 bits wrap after 330 s
+ * at 13 MHz: sched_clock keeps up by a timer every 165 s, and no timer
+ * wakes the A7s from deep idle. One that the CM4 ended only after minutes
+ * (a key did) sent sched_clock back by 100 s and the soft lockup check
+ * panicked. The physical arch counter is common to the CPUs and 56 bits
+ * wide: use that.
+ */
+static void __init mt8590_sched_clock_init(void)
+{
+	unsigned long rate = arch_timer_get_rate();
+
+	if (rate)
+		sched_clock_register(mt8590_read_cntpct, 56, rate);
+}
+
 static int __init mt8590_pm_init(void)
 {
 	struct device_node *np;
@@ -1251,6 +1495,8 @@ static int __init mt8590_pm_init(void)
 		pr_err("mt8590-pm: no SPM registers or interrupt\n");
 		return -ENODEV;
 	}
+	mt8590_sched_clock_init();
+	mt8590_crumbs_init();
 
 	wdt = ioremap(TOPRGU_BASE, 0x100);
 	topck = ioremap(TOPCKGEN_BASE, 0x300);

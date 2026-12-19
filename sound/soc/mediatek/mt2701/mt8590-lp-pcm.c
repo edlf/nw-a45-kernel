@@ -20,6 +20,7 @@
 
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/firmware.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -30,6 +31,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
+#include <linux/unaligned.h>
 #include <linux/soc/mediatek/mt8590-pm.h>
 #include <linux/vmalloc.h>
 #include <sound/pcm_params.h>
@@ -46,6 +48,21 @@
 #define CMSYS_SOFT0		BIT(2)
 
 #define CM4_CODE_SIZE		0x30000
+
+/*
+ * Our own CM4 firmware (cm4fw/ in the Walkman tree), loaded in place of
+ * the boot loader's when the low-power PCM is first opened. It keeps the
+ * stock firmware's interface, and adds a header after its vectors and a
+ * status block in the shared SRAM.
+ */
+static char *cm4_fw = "mediatek/mt8590-cm4.bin";
+module_param(cm4_fw, charp, 0644);
+MODULE_PARM_DESC(cm4_fw, "own CM4 firmware to load; empty: the boot loader's");
+
+#define CM4_STACK_TOP		0x20015000
+#define LP_FW_HEADER		0xc0	/* in the image: magic, version */
+#define LP_FW_INFO		0x100	/* in the shared SRAM: struct fw_info */
+#define LP_FW_MAGIC		0x46344d43	/* "CM4F" */
 #define AFE_SRAM_SIZE		0x20000
 
 /* struct lp_info, in the shared ("bitstream") SRAM */
@@ -68,6 +85,10 @@
 #define LP_SLAVE_CLOCK		0x50
 #define LP_UNIVPLL_KEEP		0x54
 #define LP_INFO_SIZE		0x58
+/* the patched DRAM waits' counters, see lp_patch_firmware() */
+#define LP_WAKE_RETRIES		0xfff0
+#define LP_SLEEP_RETRIES	0xfff4
+#define LP_STAGE		0xfff8	/* 0 none, 1 DRAM wake, 2 DRAM sleep */
 
 #define LP_MODE_NORMAL		0
 #define LP_MODE_LOWPOWER	1
@@ -103,6 +124,8 @@ struct mt8590_lp {
 	void __iomem *info;
 	void __iomem *sram;
 	void *code_backup;
+	void *own_fw;		/* our firmware's image, if it runs */
+	bool fw_tried;
 	struct clk *cm4_ck;
 	struct clk *apdma_ck;
 	struct clk *intbus_ck, *clk26m, *intbus_parent;
@@ -147,6 +170,65 @@ static void lp_leave_region(struct mt8590_lp *lp, u32 region)
 	lp_wr(lp, region + 4 + 4 * LP_CPU_AP, 0);
 }
 
+/* with lp->lock: count what the CM4 copied since the last look */
+static void lp_track_copy(struct mt8590_lp *lp, u32 offset)
+{
+	if (offset >= lp->buf_bytes)
+		return;
+	lp->copy_total += offset >= lp->copy_last ?
+			  offset - lp->copy_last :
+			  offset + lp->buf_bytes - lp->copy_last;
+	lp->copy_last = offset;
+}
+
+/*
+ * What the firmware copies into the AFE SRAM at a time, and the ring's
+ * size there: a third of the DRAM ring, at most 128 KiB. It wakes the A7s
+ * while it has less than two of these left to copy.
+ */
+static u32 lp_sram_chunk(u32 buf_bytes)
+{
+	return buf_bytes >= 0x60000 ? 0x20000 : buf_bytes / 48 * 16;
+}
+
+/*
+ * Whether the A7s may go off: the CM4 must have more than its wake mark
+ * still to copy. It cannot tell an empty ring from a full one (it counts
+ * the application's pointer minus its own, a whole ring when they meet),
+ * so it must call for more before it gets there, and it calls only below
+ * that mark: from under it, or once past the application's pointer, it
+ * would loop the ring. Prepare puts both at 0, so the frames written less
+ * those copied, both modulo the boundary, are what it has in hand.
+ */
+static bool mt8590_lp_can_sleep(void *data)
+{
+	struct mt8590_lp *lp = data;
+	struct snd_pcm_runtime *runtime;
+	snd_pcm_uframes_t boundary, copied, queued;
+	u32 rem;
+	bool ok = false;
+
+	spin_lock(&lp->lock);
+	if (!lp->running || !lp->substream)
+		goto out;
+	runtime = lp->substream->runtime;
+	boundary = runtime->boundary;
+	lp_track_copy(lp, lp_rd(lp, LP_BUF_HW_POINTER) - lp->base);
+	div_u64_rem(div_u64(lp->copy_total, frames_to_bytes(runtime, 1)),
+		    boundary, &rem);
+	copied = rem;
+	queued = READ_ONCE(runtime->control->appl_ptr);
+	queued = queued >= copied ? queued - copied : queued + boundary - copied;
+	/* past the application's pointer: it is replaying old samples */
+	if (queued > runtime->buffer_size)
+		goto out;
+	ok = frames_to_bytes(runtime, queued) >
+	     2 * lp_sram_chunk(lp->buf_bytes);
+out:
+	spin_unlock(&lp->lock);
+	return ok;
+}
+
 /* the vendor's lp_switch_mode(): the A7s are going off, or are back */
 static void mt8590_lp_set_mode(void *data, bool low_power)
 {
@@ -156,6 +238,23 @@ static void mt8590_lp_set_mode(void *data, bool low_power)
 	lp_wr(lp, LP_MODE, low_power ? LP_MODE_LOWPOWER : LP_MODE_NORMAL);
 	lp_leave_region(lp, LP_MODE_REGION);
 }
+
+/* debug: what the CM4 shows after a deep idle that ran long */
+static void mt8590_lp_debug(void *data, u32 *out)
+{
+	struct mt8590_lp *lp = data;
+
+	out[0] = readl(lp->info + LP_WAKE_RETRIES);
+	out[1] = readl(lp->info + LP_SLEEP_RETRIES);
+	out[2] = readl(lp->info + LP_STAGE);
+	out[3] = lp_rd(lp, LP_MODE);
+}
+
+static const struct mt8590_lp_ops mt8590_lp_pm_ops = {
+	.can_sleep = mt8590_lp_can_sleep,
+	.set_mode = mt8590_lp_set_mode,
+	.debug = mt8590_lp_debug,
+};
 
 static int lp_cmd(struct mt8590_lp *lp, u32 cmd)
 {
@@ -210,17 +309,6 @@ bool mt8590_lp_busy(struct mtk_base_afe *afe)
 
 /* DL1's end, where the CM4 plays from: the AFE SRAM */
 #define LP_AFE_DL1_END		0x1248
-
-/* with lp->lock: count what the CM4 copied since the last look */
-static void lp_track_copy(struct mt8590_lp *lp, u32 offset)
-{
-	if (offset >= lp->buf_bytes)
-		return;
-	lp->copy_total += offset >= lp->copy_last ?
-			  offset - lp->copy_last :
-			  offset + lp->buf_bytes - lp->copy_last;
-	lp->copy_last = offset;
-}
 
 static irqreturn_t mt8590_lp_afe_isr(int irq, void *dev)
 {
@@ -278,6 +366,60 @@ static struct mt8590_lp *lp_of(struct snd_soc_component *component)
 	return priv->lp;
 }
 
+/*
+ * Put our firmware in the CM4's place, once, at the first open: the root
+ * file system is there by then. If it is missing, not ours, or does not
+ * come up, the boot loader's firmware stays (or comes back).
+ */
+static void lp_load_firmware(struct mt8590_lp *lp)
+{
+	struct device *dev = lp->afe->dev;
+	const struct firmware *fw;
+	u32 v;
+	int ret;
+
+	if (lp->fw_tried || !cm4_fw || !*cm4_fw)
+		return;
+	lp->fw_tried = true;
+	ret = request_firmware(&fw, cm4_fw, dev);
+	if (ret) {
+		dev_info(dev, "no %s (%d): the boot loader's CM4 firmware\n",
+			 cm4_fw, ret);
+		return;
+	}
+	if (fw->size < LP_FW_HEADER + 8 || fw->size > CM4_CODE_SIZE ||
+	    get_unaligned_le32(fw->data) != CM4_STACK_TOP ||
+	    get_unaligned_le32(fw->data + LP_FW_HEADER) != LP_FW_MAGIC) {
+		dev_warn(dev, "%s is not a CM4 firmware of ours\n", cm4_fw);
+		goto out;
+	}
+	lp->own_fw = devm_kzalloc(dev, CM4_CODE_SIZE, GFP_KERNEL);
+	if (!lp->own_fw)
+		goto out;
+	memcpy(lp->own_fw, fw->data, fw->size);
+
+	lp_cm4_stop(lp);
+	writel(0, lp->info + LP_FW_INFO);
+	memcpy_toio(lp->code, lp->own_fw, CM4_CODE_SIZE);
+	lp_cm4_start(lp);
+	/* it writes its magic last, once it has cleared the shared state */
+	ret = readl_poll_timeout(lp->info + LP_FW_INFO, v, v == LP_FW_MAGIC,
+				 100, 100000);
+	if (ret) {
+		dev_err(dev, "CM4 firmware %s did not start\n", cm4_fw);
+		lp_cm4_stop(lp);
+		memcpy_toio(lp->code, lp->code_backup, CM4_CODE_SIZE);
+		lp_cm4_start(lp);
+		devm_kfree(dev, lp->own_fw);
+		lp->own_fw = NULL;
+		goto out;
+	}
+	dev_info(dev, "CM4 firmware %s, version %u\n", cm4_fw,
+		 readl(lp->info + LP_FW_INFO + 4));
+out:
+	release_firmware(fw);
+}
+
 static int mt8590_lp_open(struct snd_soc_component *component,
 			  struct snd_pcm_substream *substream)
 {
@@ -289,6 +431,7 @@ static int mt8590_lp_open(struct snd_soc_component *component,
 	/* DL1's memif keeps its last substream: open means it has a runtime */
 	if (lp->substream || (dl1 && dl1->runtime))
 		return -EBUSY;
+	lp_load_firmware(lp);
 
 	ret = pm_runtime_resume_and_get(afe->dev);
 	if (ret)
@@ -439,11 +582,11 @@ static int mt8590_lp_trigger(struct snd_soc_component *component,
 		lp->running = true;
 		spin_unlock_irqrestore(&lp->lock, flags);
 		/* from now on the A7s may go off while it plays */
-		mt8590_pm_set_lp(true, mt8590_lp_set_mode, lp);
+		mt8590_pm_set_lp(&mt8590_lp_pm_ops, lp);
 		return 0;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
-		mt8590_pm_set_lp(false, NULL, NULL);
+		mt8590_pm_set_lp(NULL, NULL);
 		spin_lock_irqsave(&lp->lock, flags);
 		lp->running = false;
 		spin_unlock_irqrestore(&lp->lock, flags);
@@ -565,6 +708,185 @@ static struct snd_soc_dai_driver mt8590_lp_dai = {
 	},
 };
 
+/*
+ * While the A7s are off the firmware takes the DRAM down between its copies
+ * and back up for each, through its SPM request (SRC_REQ bit 0), and both
+ * ways it then waits on the SPM's power status with no way out: after a
+ * drop for the DDR PHY to be off (or the A7s on), after a raise for the DDR
+ * PHY and the DRAM controller to be up. Now and then the SPM misses one,
+ * seemingly when it comes while the SPM is still busy with the one before:
+ * then the CM4 waits there until a key wakes the A7s, its copy stopped and
+ * the AFE playing its SRAM over and over. Give both waits a limit, ~50 ms,
+ * past which the CM4 wakes the A7s itself with the firmware's own wake (as
+ * its main loop calls it) and waits on: the A7s on end the first wait, and
+ * the SPM brings the DRAM up with them for the second, as it did for a key.
+ * (Dropping and raising the request again instead left the SPM deaf even
+ * to keys.) Each counted in the shared SRAM, at CM4 0x2000fff0 and fff4
+ * (LP_WAKE_RETRIES, LP_SLEEP_RETRIES); fff8 says which wait it is in.
+ * Source: out/cm4/cave.S, linked by out/cm4/link.ld.
+ */
+#define LP_CAVE_AT		0x5800
+#define LP_IMAGE_END		0x568c	/* in its scatter table */
+
+struct lp_patch {
+	u32 at;
+	u8 orig[24];
+	u8 new[8];
+};
+
+static const struct lp_patch lp_patches[] = {
+	{	/* the DRAM wake: wait for PWR_STATUS bit 2 */
+		.at = 0x4640,
+		.orig = {
+			0x20, 0x46, 0xff, 0xf7, 0xd0, 0xfd, 0x10, 0xf0, 0x04, 0x0f, 0xf9, 0xd0,
+			0x47, 0x48, 0xff, 0xf7, 0xca, 0xfd, 0x06, 0x46, 0x20, 0x46, 0xff, 0xf7,
+		},
+		.new = {	/* bl 0x5800; b.w 0x4670 */
+			0x01, 0xf0, 0xde, 0xf8, 0x00, 0xf0, 0x14, 0xb8,
+		},
+	}, {	/* the DRAM sleep: wait for PWR_STATUS bit 12 or not bit 2 */
+		.at = 0x46c8,
+		.orig = {
+			0x20, 0x46, 0xff, 0xf7, 0x8c, 0xfd, 0x10, 0xf4, 0x80, 0x5f, 0x05, 0xd1,
+			0x20, 0x46, 0xff, 0xf7, 0x86, 0xfd, 0x10, 0xf0, 0x04, 0x0f, 0xf3, 0xd1,
+		},
+		.new = {	/* bl 0x5860; b.w 0x46e0 */
+			0x01, 0xf0, 0xca, 0xf8, 0x00, 0xf0, 0x08, 0xb8,
+		},
+	},
+};
+
+/*
+ * the two waits, at 0x5800 and 0x5860 (out/cm4/cave.S): each notes in
+ * LP_STAGE which one the CM4 is in while it waits
+ */
+static const u8 lp_cave[] = {
+	0xf0, 0xb5, 0x0f, 0x48, 0x01, 0x21, 0x01, 0x60, 0x46, 0xf2, 0xa8, 0x17,
+	0x20, 0x46, 0xfe, 0xf7, 0xea, 0xfc, 0x10, 0xf0, 0x04, 0x0f, 0x05, 0xd0,
+	0x28, 0x46, 0xfe, 0xf7, 0xe4, 0xfc, 0x10, 0xf4, 0x80, 0x3f, 0x08, 0xd0,
+	0x01, 0x3f, 0xf1, 0xd1, 0x06, 0x48, 0x01, 0x68, 0x01, 0x31, 0x01, 0x60,
+	0xfe, 0xf7, 0x97, 0xfe, 0xe8, 0xe7, 0x02, 0x48, 0x00, 0x21, 0x01, 0x60,
+	0xf0, 0xbd, 0x00, 0x00, 0xf8, 0xff, 0x00, 0x20, 0xf0, 0xff, 0x00, 0x20,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0xf0, 0xb5, 0x0f, 0x48, 0x02, 0x21, 0x01, 0x60, 0x46, 0xf2, 0xa8, 0x17,
+	0x20, 0x46, 0xfe, 0xf7, 0xba, 0xfc, 0x10, 0xf4, 0x80, 0x5f, 0x0e, 0xd1,
+	0x20, 0x46, 0xfe, 0xf7, 0xb4, 0xfc, 0x10, 0xf0, 0x04, 0x0f, 0x08, 0xd0,
+	0x01, 0x3f, 0xf1, 0xd1, 0x06, 0x48, 0x01, 0x68, 0x01, 0x31, 0x01, 0x60,
+	0xfe, 0xf7, 0x67, 0xfe, 0xe8, 0xe7, 0x02, 0x48, 0x00, 0x21, 0x01, 0x60,
+	0xf0, 0xbd, 0x00, 0x00, 0xf8, 0xff, 0x00, 0x20, 0xf4, 0xff, 0x00, 0x20,
+};
+
+static void lp_patch_firmware(struct device *dev, u8 *code)
+{
+	unsigned int i;
+	u32 end;
+
+	/* its scatter table says where it ends: the cave lies past that */
+	memcpy(&end, code + LP_IMAGE_END, sizeof(end));
+	for (i = 0; i < ARRAY_SIZE(lp_patches); i++)
+		if (memcmp(code + lp_patches[i].at, lp_patches[i].orig,
+			   sizeof(lp_patches[i].orig)))
+			break;
+	if (i < ARRAY_SIZE(lp_patches) || le32_to_cpu(end) != 0x5718) {
+		dev_warn(dev, "CM4 firmware not as known: DRAM waits unpatched\n");
+		return;
+	}
+	memcpy(code + LP_CAVE_AT, lp_cave, sizeof(lp_cave));
+	for (i = 0; i < ARRAY_SIZE(lp_patches); i++)
+		memcpy(code + lp_patches[i].at, lp_patches[i].new,
+		       sizeof(lp_patches[i].new));
+}
+
+static u32 lp_counter(struct device *dev, u32 ofs)
+{
+	struct mtk_base_afe *afe = dev_get_drvdata(dev);
+	struct mt2701_afe_private *priv = afe->platform_priv;
+
+	return readl(priv->lp->info + ofs);
+}
+
+static ssize_t dram_retries_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", lp_counter(dev, LP_WAKE_RETRIES));
+}
+static DEVICE_ATTR_RO(dram_retries);
+
+static ssize_t dram_sleep_retries_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", lp_counter(dev, LP_SLEEP_RETRIES));
+}
+static DEVICE_ATTR_RO(dram_sleep_retries);
+
+static ssize_t dram_stage_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", lp_counter(dev, LP_STAGE));
+}
+static DEVICE_ATTR_RO(dram_stage);
+
+/* our firmware's status block (cm4fw/src/shared.h, struct fw_info) */
+static const char * const lp_fw_info_names[] = {
+	"magic", "version", "cmd_result", "stage", "heartbeat", "ticks",
+	"copies", "copied", "sram_total", "silence", "dram_wakes",
+	"dram_wake_timeouts", "dram_wake_us_max", "dram_sleeps",
+	"dram_sleep_timeouts", "a7_wakes", "a7_wake_timeouts",
+	"a7_wake_us_max", "a7_wake_reason", "lowpower_entries",
+	"flag_timeouts", "lock_timeouts", "dma_timeouts", "errors", "error",
+	"cpu_mhz", "sram_size", "period_bytes",
+	/* version 2 */
+	"dma_us_max", "dma_retries", "dma_flag", "dma_en", "dma_len",
+	"dma_src", "dma_dst", "dma_con", "dma_pwr", "dma_src_req", "dma_mhz",
+	"dma_mode",
+	/* version 3 */
+	"dma_restarts", "sysram_probe", "a7_fail_pwr", "a7_fail_src_req",
+	"a7_fail_reg9", "a7_fail_reg13", "a7_fail_event", "a7_fail_isr",
+	"a7_fail_flag",
+	/* version 9 */
+	"no_ticks",
+};
+
+static ssize_t cm4_info_show(struct device *dev,
+			     struct device_attribute *attr, char *buf)
+{
+	int i, n, len = 0;
+
+	if (lp_counter(dev, LP_FW_INFO) != LP_FW_MAGIC)
+		return sysfs_emit(buf, "stock\n");
+	/* version 1 has the first 28 fields, version 2 the first 40 */
+	switch (lp_counter(dev, LP_FW_INFO + 4)) {
+	case 1:
+		n = 28;
+		break;
+	case 2:
+		n = 40;
+		break;
+	case 3 ... 8:
+		n = 49;
+		break;
+	default:
+		n = ARRAY_SIZE(lp_fw_info_names);
+	}
+	for (i = 0; i < n; i++)
+		len += sysfs_emit_at(buf, len, i == 2 ? "%s=%d%c" : "%s=%u%c",
+				     lp_fw_info_names[i],
+				     lp_counter(dev, LP_FW_INFO + 4 * i),
+				     i + 1 < n ? ' ' : '\n');
+	return len;
+}
+static DEVICE_ATTR_RO(cm4_info);
+
+static struct attribute *mt8590_lp_attrs[] = {
+	&dev_attr_dram_retries.attr,
+	&dev_attr_dram_sleep_retries.attr,
+	&dev_attr_dram_stage.attr,
+	&dev_attr_cm4_info.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(mt8590_lp);
+
 static void mt8590_lp_unregister_pdev(void *pdev)
 {
 	platform_device_unregister(pdev);
@@ -636,6 +958,11 @@ int mt8590_lp_probe(struct mtk_base_afe *afe)
 
 	/* the boot loader's copy of the firmware, for after a suspend */
 	memcpy_fromio(lp->code_backup, lp->code, CM4_CODE_SIZE);
+	lp_patch_firmware(dev, lp->code_backup);
+	memcpy_toio(lp->code, lp->code_backup, CM4_CODE_SIZE);
+	writel(0, lp->info + LP_WAKE_RETRIES);
+	writel(0, lp->info + LP_SLEEP_RETRIES);
+	writel(0, lp->info + LP_STAGE);
 	if (readl(lp->code) != 0x20015000)
 		dev_warn(dev, "CM4 firmware stack pointer is %#x\n",
 			 readl(lp->code));
@@ -702,6 +1029,7 @@ static int mt8590_lp_pcm_probe(struct platform_device *pdev)
 struct platform_driver mt8590_lp_pcm_driver = {
 	.driver = {
 		.name = "mt8590-lp-pcm",
+		.dev_groups = mt8590_lp_groups,
 	},
 	.probe = mt8590_lp_pcm_probe,
 };
@@ -722,6 +1050,9 @@ void mt8590_lp_resume(struct mtk_base_afe *afe)
 
 	if (!lp)
 		return;
-	memcpy_toio(lp->code, lp->code_backup, CM4_CODE_SIZE);
+	memcpy_toio(lp->code, lp->own_fw ?: lp->code_backup, CM4_CODE_SIZE);
+	writel(0, lp->info + LP_WAKE_RETRIES);
+	writel(0, lp->info + LP_SLEEP_RETRIES);
+	writel(0, lp->info + LP_STAGE);
 	lp_cm4_start(lp);
 }
