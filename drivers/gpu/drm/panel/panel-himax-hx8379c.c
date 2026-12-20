@@ -41,6 +41,8 @@ struct hx8379c {
 	/* or a reset controller: on the NW-A45 the line is an MMSYS bit */
 	struct reset_control *reset;
 	struct regulator_bulk_data supplies[2];
+	/* not prepared since probe: the boot loader may have left it on */
+	bool from_boot;
 };
 
 static inline struct hx8379c *panel_to_hx8379c(struct drm_panel *panel)
@@ -116,6 +118,29 @@ static int hx8379c_prepare(struct drm_panel *panel)
 	ret = regulator_bulk_enable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
 	if (ret)
 		return ret;
+
+	/*
+	 * After a reboot the panel has kept its power (only a power-on cuts
+	 * it), and the boot loader has brought it up once more: a reset
+	 * pulse on a running panel left its colours wrong until the first
+	 * display off/on. Take it down first as unprepare() does -- display
+	 * off, sleep in -- and hold the reset line low for a while, as it
+	 * stays while the screen is off.
+	 */
+	if (ctx->from_boot) {
+		ctx->from_boot = false;
+		mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
+		mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
+		mipi_dsi_msleep(&dsi_ctx, 120);
+		dsi_ctx.accum_err = 0;	/* a panel that was off does not answer */
+		if (ctx->reset_gpio) {
+			gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+			msleep(50);
+		} else if (ctx->reset) {
+			reset_control_assert(ctx->reset);
+			msleep(50);
+		}
+	}
 
 	if (ctx->reset_gpio) {
 		gpiod_set_value_cansleep(ctx->reset_gpio, 0);
@@ -237,6 +262,7 @@ static int hx8379c_probe(struct mipi_dsi_device *dsi)
 		return ret;
 
 	ctx->panel.prepare_prev_first = true;
+	ctx->from_boot = true;
 
 	dsi->lanes = 2;
 	dsi->format = MIPI_DSI_FMT_RGB888;
