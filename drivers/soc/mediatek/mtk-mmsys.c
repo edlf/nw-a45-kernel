@@ -446,6 +446,29 @@ static int mtk_mmsys_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	/*
+	 * MT8590 (Sony NW-A45): the boot loader sets the pipeline up for the
+	 * vendor kernel (BLS dither and luminance, COLOR on), and after a
+	 * reboot, a watchdog reset, the display power domain has stayed on
+	 * with whatever the last kernel and the boot loader left in it.
+	 * The DRM driver programs only what it uses, so the rest showed as
+	 * wrong colours and a garbled last line until a display off/on.
+	 * Reset every module once, as a power-up would: the registers go back
+	 * to their defaults, the same start the driver gets after the domain
+	 * has been off. Reset 32 (LCM_RST_B, the panel) is left alone; the
+	 * panel driver resets the panel itself.
+	 */
+	if (of_machine_is_compatible("mediatek,mt8590") && mmsys->data->num_resets) {
+		ret = pm_runtime_resume_and_get(dev);
+		if (!ret) {
+			writel(0, mmsys->regs + mmsys->data->sw0_rst_offset);
+			udelay(10);
+			writel(~0U, mmsys->regs + mmsys->data->sw0_rst_offset);
+			pm_runtime_put(dev);
+			dev_info(dev, "display modules reset\n");
+		}
+	}
+
 	clks = platform_device_register_data(&pdev->dev, mmsys->data->clk_driver,
 					     PLATFORM_DEVID_AUTO, NULL, 0);
 	if (IS_ERR(clks))
