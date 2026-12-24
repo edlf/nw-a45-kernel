@@ -8,6 +8,7 @@
  *
  */
 
+#include <clocksource/arm_arch_timer.h>
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/gpio/consumer.h>
@@ -82,6 +83,26 @@ static void mt6323_bbpu_power_down(struct mt6323_pwrc *pwrc)
 }
 
 /*
+ * Wait with interrupts off, but with the CPU idle: the ARM timer's event
+ * stream ends a WFE every 100 us without an interrupt, so the counter can
+ * be checked. Busy waiting otherwise.
+ */
+static void mt6323_idle_ms(unsigned int ms)
+{
+#ifdef CONFIG_ARM_ARCH_TIMER_EVTSTREAM
+	if (arch_timer_evtstrm_available()) {
+		u64 end = arch_timer_read_counter() +
+			  div_u64((u64)arch_timer_get_rate() * ms, MSEC_PER_SEC);
+
+		while (arch_timer_read_counter() < end)
+			wfe();
+		return;
+	}
+#endif
+	mdelay(ms);
+}
+
+/*
  * With a charger attached the PMIC stays up (the vendor kernel restarts
  * into its power-off charging mode here). Stay down instead, the charger
  * charging on its own, until the cable goes, when the power-down above
@@ -102,7 +123,7 @@ static void mt6323_wait_charger(struct mt6323_pwrc *pwrc)
 				mt6323_release_power_hold(pwrc);
 			}
 			mt6323_bbpu_power_down(pwrc);
-			mdelay(1000);
+			mt6323_idle_ms(1000);
 			if (!mt6323_reg_bit(pwrc, MT6323_CHR_CON0,
 					    MT6323_CHRDET))
 				return;
@@ -119,7 +140,7 @@ static void mt6323_wait_charger(struct mt6323_pwrc *pwrc)
 			do_kernel_restart(NULL);
 			return;
 		}
-		mdelay(20);
+		mt6323_idle_ms(20);
 	}
 }
 
