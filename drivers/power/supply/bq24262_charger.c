@@ -57,6 +57,9 @@
 #define BQ24262_VINDPM			0x05
 #define  BQ24262_VINDPM_PCT		GENMASK(2, 0)	/* 2 % steps over 4.2 V */
 #define BQ24262_SAFETY			0x06
+#define  BQ24262_TMR			GENMASK(6, 5)	/* fast charge safety timer */
+#define  BQ24262_TMR_9H			2
+#define  BQ24262_TMR_OFF		3
 #define  BQ24262_TS_EN			BIT(3)
 #define  BQ24262_TS_FAULT		GENMASK(2, 1)
 #define  BQ24262_TS_FAULT_HOT_COLD	1
@@ -197,7 +200,9 @@ static int bq24262_configure(struct bq24262 *bq)
 					 BQ24262_VINDPM_PCT, bq->vindpm);
 	if (!ret)
 		ret = regmap_update_bits(bq->regmap, BQ24262_SAFETY,
-					 BQ24262_TS_EN, BQ24262_TS_EN);
+					 BQ24262_TMR | BQ24262_TS_EN,
+					 FIELD_PREP(BQ24262_TMR, BQ24262_TMR_9H) |
+					 BQ24262_TS_EN);
 	if (!ret)
 		ret = regmap_write(bq->regmap, BQ24262_CONTROL,
 				   bq24262_control(bq));
@@ -772,6 +777,34 @@ static void bq24262_remove(struct i2c_client *client)
 	cancel_delayed_work_sync(&bq->work);
 }
 
+/*
+ * Off with a charger attached (mt6323-poweroff waits for the cable to go),
+ * nobody polls the chip, and the spinning CPU draws through the battery
+ * node, so the charge current may never fall to termination. So, while
+ * off: no safety timer and no termination; the chip holds the battery at
+ * the charge limit voltage and supplies the system from the input (seen
+ * for 85 min, once the CMIC no longer stops the charger: see
+ * mt6323-poweroff). Its own NTC check (TS_EN) stays on; it reverts to its
+ * defaults when the input goes, and probe programs it again.
+ */
+static void bq24262_shutdown(struct i2c_client *client)
+{
+	struct bq24262 *bq = i2c_get_clientdata(client);
+	u8 ctrl;
+
+	cancel_delayed_work_sync(&bq->work);
+	mutex_lock(&bq->lock);
+	ctrl = bq24262_control(bq) & ~BQ24262_TE;
+	/* a USB DAC's hold-off does not outlive the system */
+	if (bq->user_inhibit && !bq->timed_out && bq->temp == BQ24262_TEMP_OK)
+		ctrl &= ~BQ24262_CE_N;
+	if (regmap_update_bits(bq->regmap, BQ24262_SAFETY, BQ24262_TMR,
+			       FIELD_PREP(BQ24262_TMR, BQ24262_TMR_OFF)) ||
+	    regmap_write(bq->regmap, BQ24262_CONTROL, ctrl))
+		dev_err(bq->dev, "could not set up charging while off\n");
+	mutex_unlock(&bq->lock);
+}
+
 static int bq24262_suspend(struct device *dev)
 {
 	struct bq24262 *bq = dev_get_drvdata(dev);
@@ -820,6 +853,7 @@ static struct i2c_driver bq24262_driver = {
 	},
 	.probe = bq24262_probe,
 	.remove = bq24262_remove,
+	.shutdown = bq24262_shutdown,
 	.id_table = bq24262_id,
 };
 module_i2c_driver(bq24262_driver);
