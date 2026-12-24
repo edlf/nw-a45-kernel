@@ -24,6 +24,7 @@ struct mt6323_pwrc {
 	struct device *dev;
 	struct regmap *regmap;
 	struct gpio_desc *hold_gpio;
+	bool hold_released;
 	u32 base;
 };
 
@@ -96,6 +97,10 @@ static void mt6323_wait_charger(struct mt6323_pwrc *pwrc)
 	dev_info(pwrc->dev, "charger attached: off until it is removed or the power key is pressed\n");
 	for (;;) {
 		if (!mt6323_reg_bit(pwrc, MT6323_CHR_CON0, MT6323_CHRDET)) {
+			if (pwrc->hold_gpio && !pwrc->hold_released) {
+				pwrc->hold_released = true;
+				mt6323_release_power_hold(pwrc);
+			}
 			mt6323_bbpu_power_down(pwrc);
 			mdelay(1000);
 			if (!mt6323_reg_bit(pwrc, MT6323_CHR_CON0,
@@ -122,8 +127,24 @@ static int mt6323_do_pwroff(struct sys_off_data *data)
 {
 	struct mt6323_pwrc *pwrc = data->cb_data;
 
-	if (pwrc->hold_gpio)
+	/*
+	 * The CMIC stops the charger some 45 min after the system ready line
+	 * drops (measured: then the off system runs the battery down). With
+	 * a charger attached, keep the line up and wait; release it once the
+	 * cable goes, before the power-down.
+	 */
+	if (pwrc->hold_gpio &&
+	    mt6323_reg_bit(pwrc, MT6323_CHR_CON0, MT6323_CHRDET)) {
+		mt6323_wait_charger(pwrc);
+		mdelay(1000);
+		WARN_ONCE(1, "Unable to power off system\n");
+		return NOTIFY_DONE;
+	}
+
+	if (pwrc->hold_gpio) {
+		pwrc->hold_released = true;
 		mt6323_release_power_hold(pwrc);
+	}
 
 	mt6323_bbpu_power_down(pwrc);
 
