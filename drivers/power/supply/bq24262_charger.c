@@ -779,27 +779,32 @@ static void bq24262_remove(struct i2c_client *client)
 
 /*
  * Off with a charger attached (mt6323-poweroff waits for the cable to go),
- * nobody polls the chip, and the spinning CPU draws through the battery
- * node, so the charge current may never fall to termination. So, while
- * off: no safety timer and no termination; the chip holds the battery at
- * the charge limit voltage and supplies the system from the input (seen
- * for 85 min, once the CMIC no longer stops the charger: see
- * mt6323-poweroff). Its own NTC check (TS_EN) stays on; it reverts to its
- * defaults when the input goes, and probe programs it again.
+ * nobody polls the chip. With a charge limit set, turn off termination and
+ * the safety timer: the chip holds the battery at the limit voltage, below
+ * full, and supplies the system from the input (seen for 85 min). Without
+ * a limit that would hold the cell at its maximum voltage for as long as
+ * the cable stays in, so then the chip keeps terminating and recharging,
+ * with its 9 h timer. Its own NTC check (TS_EN) stays on; it reverts to
+ * its defaults when the input goes, and probe programs it again.
  */
 static void bq24262_shutdown(struct i2c_client *client)
 {
 	struct bq24262 *bq = i2c_get_clientdata(client);
+	bool hold;
 	u8 ctrl;
 
 	cancel_delayed_work_sync(&bq->work);
 	mutex_lock(&bq->lock);
-	ctrl = bq24262_control(bq) & ~BQ24262_TE;
+	hold = bq->end_threshold < 100;
+	ctrl = bq24262_control(bq);
+	if (hold)
+		ctrl &= ~BQ24262_TE;
 	/* a USB DAC's hold-off does not outlive the system */
 	if (bq->user_inhibit && !bq->timed_out && bq->temp == BQ24262_TEMP_OK)
 		ctrl &= ~BQ24262_CE_N;
 	if (regmap_update_bits(bq->regmap, BQ24262_SAFETY, BQ24262_TMR,
-			       FIELD_PREP(BQ24262_TMR, BQ24262_TMR_OFF)) ||
+			       FIELD_PREP(BQ24262_TMR, hold ? BQ24262_TMR_OFF :
+						       BQ24262_TMR_9H)) ||
 	    regmap_write(bq->regmap, BQ24262_CONTROL, ctrl))
 		dev_err(bq->dev, "could not set up charging while off\n");
 	mutex_unlock(&bq->lock);
