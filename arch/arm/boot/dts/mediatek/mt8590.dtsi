@@ -16,6 +16,7 @@
 #include <dt-bindings/clock/mt2701-clk.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/memory/mt2701-larb-port.h>
 #include <dt-bindings/phy/phy.h>
 #include <dt-bindings/power/mt2701-power.h>
 #include <dt-bindings/reset/mt2701-resets.h>
@@ -274,6 +275,16 @@
 				     <GIC_SPI 114 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
+		smi_common: smi@1000c000 {
+			compatible = "mediatek,mt2701-smi-common";
+			reg = <0x1000c000 0x1000>;
+			clocks = <&infracfg CLK_INFRA_SMI>,
+				 <&mmsys CLK_MM_SMI_COMMON>,
+				 <&infracfg CLK_INFRA_SMI>;
+			clock-names = "apb", "smi", "async";
+			power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
+		};
+
 		pwrap: pwrap@1000d000 {
 			compatible = "mediatek,mt2701-pwrap";
 			reg = <0x1000d000 0x1000>;
@@ -314,6 +325,22 @@
 			      <0x10214000 0x2000>,
 			      <0x10216000 0x2000>;
 			interrupts = <GIC_PPI 9 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_LEVEL_HIGH)>;
+		};
+
+		/*
+		 * M4U. Only the display's larb is described: the video decoder
+		 * and image ones have no users here. The vendor sets the ports
+		 * up through the TEE, but the registers take normal world
+		 * writes as well.
+		 */
+		iommu: iommu@10205000 {
+			compatible = "mediatek,mt2701-m4u";
+			reg = <0x10205000 0x1000>;
+			interrupts = <GIC_SPI 106 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&infracfg CLK_INFRA_M4U>;
+			clock-names = "bclk";
+			mediatek,larbs = <&larb0>;
+			#iommu-cells = <1>;
 		};
 
 		efuse: efuse@10206000 {
@@ -696,8 +723,8 @@
 
 		/*
 		 * Display: the MT2701 main path, OVL -> RDMA0 -> COLOR -> BLS ->
-		 * DSI. No IOMMU yet: the engines read physical addresses (SMI
-		 * bypass, as the boot loader leaves it).
+		 * DSI. OVL reads memory through the M4U; RDMA0 takes OVL's output
+		 * directly, but has a port of its own.
 		 */
 		mmsys: syscon@14000000 {
 			compatible = "mediatek,mt2701-mmsys", "syscon";
@@ -712,6 +739,7 @@
 			reg = <0x14007000 0x1000>;
 			interrupts = <GIC_SPI 153 IRQ_TYPE_LEVEL_LOW>;
 			clocks = <&mmsys CLK_MM_DISP_OVL>;
+			iommus = <&iommu MT2701_M4U_PORT_DISP_OVL_0>;
 			power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
 		};
 
@@ -720,6 +748,7 @@
 			reg = <0x14008000 0x1000>;
 			interrupts = <GIC_SPI 152 IRQ_TYPE_LEVEL_LOW>;
 			clocks = <&mmsys CLK_MM_DISP_RDMA>;
+			iommus = <&iommu MT2701_M4U_PORT_DISP_RDMA>;
 			power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
 		};
 
@@ -759,6 +788,17 @@
 			reg = <0x1400e000 0x1000>;
 			interrupts = <GIC_SPI 161 IRQ_TYPE_LEVEL_LOW>;
 			clocks = <&mmsys CLK_MM_MUTEX_32K>;
+			power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
+		};
+
+		larb0: larb@14010000 {
+			compatible = "mediatek,mt2701-smi-larb";
+			reg = <0x14010000 0x1000>;
+			mediatek,smi = <&smi_common>;
+			mediatek,larb-id = <0>;
+			clocks = <&mmsys CLK_MM_SMI_LARB0>,
+				 <&mmsys CLK_MM_SMI_LARB0>;
+			clock-names = "apb", "smi";
 			power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
 		};
 	};
